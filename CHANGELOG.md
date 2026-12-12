@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 1.2.1 - 2026-12-12
+
+- Updated `serde_json` to 1.0.157 and replaced withdrawn versions of Serde and `pin-project-lite`.
 - WebSocket rejections, user termination, shutdown, idle timeouts and oversized messages now send matching Pusher errors and WebSocket close codes.
 - The backend event limit counts every event in a batch. Over-quota batches return HTTP 429 before delivery or cache writes. Empty batches return HTTP 400.
 - Redis heartbeats restore missing occupancy tokens for active channels after a restart. Dropped adapters stop renewing presence leases.

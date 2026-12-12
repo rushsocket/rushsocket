@@ -1,6 +1,6 @@
 [package]
 name = "rushsocket"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "A Pusher Protocol v7 compatible WebSocket server written in Rust"
 license = "MIT OR Apache-2.0"
