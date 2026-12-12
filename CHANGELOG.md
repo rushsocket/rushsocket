@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.2.2 - 2026-12-12
+
+- REST broadcasts encode the payload once across all target channels. WebSocket delivery and presence replies copy less data.
+- Redis returns distinct presence counts without sending the full member roster to the server.
+- The local adapter no longer retains empty rosters when a zero member limit rejects a presence subscription.
+- WebSocket disconnects and unsubscribes now share cleanup logic. Single and batch REST events share validation and delivery logic.
+
 ## 1.2.1 - 2026-12-12
 
 - Updated `serde_json` to 1.0.157 and replaced withdrawn versions of Serde and `pin-project-lite`.

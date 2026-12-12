@@ -87,7 +87,7 @@ curl -sSfL https://raw.githubusercontent.com/rushsocket/rushsocket/main/install.
 To install a specific version:
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/rushsocket/rushsocket/main/install.sh | sudo bash -s -- v1.2.1
+curl -sSfL https://raw.githubusercontent.com/rushsocket/rushsocket/main/install.sh | sudo bash -s -- v1.2.2
 ```
 
 Supported platforms: **Linux** and **macOS** only. Windows is not supported.
