@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use serde_json::Value;
 
 use crate::auth;
 use crate::protocol::channels::{self, ChannelKind};
@@ -7,287 +10,167 @@ use crate::state::AppState;
 use crate::webhook::WebhookEvent;
 use crate::websocket::connection::WsConnection;
 
-fn send_subscription_error(conn: &WsConnection, channel: &str, message: &str, status: u16) {
-    conn.send(&ServerMessage::subscription_error(channel, message, status));
+struct PresenceJoin {
+    user_id: String,
+    user_info: Value,
+    is_new: bool,
+    members: HashMap<String, Value>,
 }
 
-fn extract_data(msg: &ClientMessage) -> Option<serde_json::Map<String, serde_json::Value>> {
-    if let Some(obj) = msg.data.as_object() {
-        return Some(obj.clone());
+async fn join_presence(
+    state: &AppState,
+    conn: &WsConnection,
+    channel: &str,
+    raw: &str,
+) -> Result<PresenceJoin, &'static str> {
+    let mut data: Value = serde_json::from_str(raw).map_err(|_| "Invalid channel_data JSON")?;
+    let user_id = data
+        .get("user_id")
+        .and_then(super::user_id)
+        .ok_or("channel_data must contain user_id")?;
+    if data.to_string().len() > conn.app.max_presence_member_size_in_kb.saturating_mul(1024) {
+        return Err("Member data too large");
     }
-    if let Some(s) = msg.data.as_str() {
-        return serde_json::from_str(s).ok();
-    }
-    None
+    let user_info = data
+        .get_mut("user_info")
+        .map(Value::take)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let (is_new, members) = state
+        .adapter
+        .try_add_presence_member(
+            &conn.app.id,
+            channel,
+            &conn.socket_id,
+            &user_id,
+            &user_info,
+            conn.app.max_presence_members_per_channel,
+        )
+        .await
+        .map_err(|_| "Over presence member limit")?;
+    Ok(PresenceJoin {
+        user_id,
+        user_info,
+        is_new,
+        members,
+    })
 }
 
 pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &ClientMessage) {
-    let data = match extract_data(msg) {
-        Some(d) => d,
-        None => {
-            conn.send(&ServerMessage::error("Invalid data", Some(4009)));
-            return;
-        }
-    };
-
-    let channel = match data.get("channel").and_then(|v| v.as_str()) {
-        Some(c) => c.to_string(),
-        None => {
-            conn.send(&ServerMessage::error("No channel provided", Some(4009)));
-            return;
-        }
-    };
-
-    // Validate channel name
-    if !channels::is_valid_channel_name(&channel)
-        || channel.len() > conn.app.max_channel_name_length
-    {
-        send_subscription_error(conn, &channel, "Invalid channel name", 403);
+    let Some(data) = msg.data_object() else {
+        conn.send(&ServerMessage::error("Invalid data", Some(4009)));
         return;
+    };
+    let Some(channel) = data.get("channel").and_then(Value::as_str) else {
+        conn.send(&ServerMessage::error("No channel provided", Some(4009)));
+        return;
+    };
+    let reject = |message, status| {
+        conn.send(&ServerMessage::subscription_error(channel, message, status));
+    };
+    if !channels::is_valid_channel_name(channel) || channel.len() > conn.app.max_channel_name_length
+    {
+        return reject("Invalid channel name", 403);
     }
 
-    let kind = ChannelKind::from_name(&channel);
+    let kind = ChannelKind::from_name(channel);
     let app_id = &conn.app.id;
 
-    // Already subscribed: re-ack without adapter add, webhooks, or cache replay.
-    if conn.is_subscribed(&channel) {
+    // Re-ack existing subscriptions without repeating joins, webhooks or replay.
+    if conn.is_subscribed(channel) {
         if kind.is_presence() {
-            let members = state.adapter.get_presence_members(app_id, &channel).await;
-            let ids: Vec<String> = members.keys().cloned().collect();
-            let hash = serde_json::json!(members);
-            conn.send(&ServerMessage::presence_subscription_succeeded(
-                &channel,
-                &ids,
-                &hash,
-                members.len(),
-            ));
+            let members = state.adapter.get_presence_members(app_id, channel).await;
+            conn.send(&ServerMessage::presence_snapshot(channel, &members));
         } else {
-            conn.send(&ServerMessage::subscription_succeeded(&channel));
+            conn.send(&ServerMessage::subscription_succeeded(channel));
         }
         return;
     }
 
-    match kind {
-        ChannelKind::Public | ChannelKind::CachePublic => {
-            let occupied = state
-                .adapter
-                .add_to_channel(app_id, &conn.socket_id, &channel)
-                .await;
-            conn.add_channel(channel.clone());
-            conn.send(&ServerMessage::subscription_succeeded(&channel));
-
-            if state
-                .adapter
-                .is_channel_globally_occupied(app_id, &channel, occupied)
-                .await
-                && let Some(wh) = state.webhooks.as_ref().and_then(|w| w.get(app_id))
-            {
-                wh.send(WebhookEvent::channel_occupied(&channel));
-            }
-            crate::webhook::send_subscription_count(
-                state,
-                app_id,
-                &channel,
-                conn.app.enable_subscription_count_webhook,
-            )
-            .await;
-
-            // Replay cached event for cache channels
-            if kind.is_cache() {
-                replay_cache(state, conn, &channel).await;
+    let mut presence = None;
+    if kind.requires_auth() {
+        let Some(auth) = data.get("auth").and_then(Value::as_str) else {
+            return reject("Authorization required", 401);
+        };
+        let channel_data = if kind.is_presence() {
+            let Some(raw) = data.get("channel_data").and_then(Value::as_str) else {
+                return reject("Presence channel requires channel_data", 403);
+            };
+            Some(raw)
+        } else {
+            None
+        };
+        if !auth::verify_channel_auth(
+            &conn.app.key,
+            &conn.app.secret,
+            &conn.socket_id,
+            channel,
+            channel_data,
+            auth,
+        ) {
+            return reject("Authorization failed", 401);
+        }
+        if let Some(raw) = channel_data {
+            match join_presence(state, conn, channel, raw).await {
+                Ok(join) => presence = Some(join),
+                Err(message) => return reject(message, 403),
             }
         }
-        ChannelKind::Private
-        | ChannelKind::EncryptedPrivate
-        | ChannelKind::CachePrivate
-        | ChannelKind::CacheEncryptedPrivate => {
-            let auth_str = match data.get("auth").and_then(|v| v.as_str()) {
-                Some(a) => a,
-                None => {
-                    send_subscription_error(conn, &channel, "Authorization required", 401);
-                    return;
-                }
-            };
+    }
 
-            if !auth::verify_channel_auth(
-                &conn.app.key,
-                &conn.app.secret,
-                &conn.socket_id,
-                &channel,
-                None,
-                auth_str,
-            ) {
-                send_subscription_error(conn, &channel, "Authorization failed", 401);
-                return;
-            }
+    let occupied = state
+        .adapter
+        .add_to_channel(app_id, &conn.socket_id, channel)
+        .await;
+    conn.add_channel(channel.to_owned());
+    if let Some(join) = &presence {
+        conn.set_presence(
+            channel.to_owned(),
+            join.user_id.clone(),
+            join.user_info.clone(),
+        );
+    } else {
+        conn.send(&ServerMessage::subscription_succeeded(channel));
+    }
 
-            let occupied = state
+    let webhook = state.webhooks.as_ref().and_then(|w| w.get(app_id));
+    if state
+        .adapter
+        .is_channel_globally_occupied(app_id, channel, occupied)
+        .await
+        && let Some(wh) = webhook
+    {
+        wh.send(WebhookEvent::channel_occupied(channel));
+    }
+
+    if let Some(join) = presence {
+        conn.send(&ServerMessage::presence_snapshot(channel, &join.members));
+        if join.is_new {
+            let added = ServerMessage::member_added(channel, &join.user_id, &join.user_info);
+            state
                 .adapter
-                .add_to_channel(app_id, &conn.socket_id, &channel)
-                .await;
-            conn.add_channel(channel.clone());
-            conn.send(&ServerMessage::subscription_succeeded(&channel));
-
-            if state
-                .adapter
-                .is_channel_globally_occupied(app_id, &channel, occupied)
-                .await
-                && let Some(wh) = state.webhooks.as_ref().and_then(|w| w.get(app_id))
-            {
-                wh.send(WebhookEvent::channel_occupied(&channel));
-            }
-            crate::webhook::send_subscription_count(
-                state,
-                app_id,
-                &channel,
-                conn.app.enable_subscription_count_webhook,
-            )
-            .await;
-
-            if kind.is_cache() {
-                replay_cache(state, conn, &channel).await;
-            }
-        }
-        ChannelKind::Presence | ChannelKind::CachePresence => {
-            let auth_str = match data.get("auth").and_then(|v| v.as_str()) {
-                Some(a) => a,
-                None => {
-                    send_subscription_error(conn, &channel, "Authorization required", 401);
-                    return;
-                }
-            };
-
-            let channel_data_str = match data.get("channel_data").and_then(|v| v.as_str()) {
-                Some(d) => d.to_string(),
-                None => {
-                    send_subscription_error(
-                        conn,
-                        &channel,
-                        "Presence channel requires channel_data",
-                        403,
-                    );
-                    return;
-                }
-            };
-
-            if !auth::verify_channel_auth(
-                &conn.app.key,
-                &conn.app.secret,
-                &conn.socket_id,
-                &channel,
-                Some(&channel_data_str),
-                auth_str,
-            ) {
-                send_subscription_error(conn, &channel, "Authorization failed", 401);
-                return;
-            }
-
-            let channel_data: serde_json::Value = match serde_json::from_str(&channel_data_str) {
-                Ok(d) => d,
-                Err(_) => {
-                    send_subscription_error(conn, &channel, "Invalid channel_data JSON", 403);
-                    return;
-                }
-            };
-
-            let user_id = match channel_data.get("user_id").and_then(|v| {
-                v.as_str()
-                    .map(|s| s.to_string())
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            }) {
-                Some(id) => id,
-                None => {
-                    send_subscription_error(
-                        conn,
-                        &channel,
-                        "channel_data must contain user_id",
-                        403,
-                    );
-                    return;
-                }
-            };
-
-            let user_info = channel_data
-                .get("user_info")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-
-            // Check member size limit
-            let member_json = serde_json::to_string(&channel_data).unwrap_or_default();
-            if member_json.len() > conn.app.max_presence_member_size_in_kb.saturating_mul(1024) {
-                send_subscription_error(conn, &channel, "Member data too large", 403);
-                return;
-            }
-
-            // Atomically check presence member limit and add (no TOCTOU race).
-            // In Redis mode, the member snapshot is fetched cluster-wide after the local insert.
-            let (is_new_member, members) = match state
-                .adapter
-                .try_add_presence_member(
+                .send_to_channel(
                     app_id,
-                    &channel,
-                    &conn.socket_id,
-                    &user_id,
-                    &user_info,
-                    conn.app.max_presence_members_per_channel,
+                    channel,
+                    added.to_json().into(),
+                    Some(&conn.socket_id),
                 )
-                .await
-            {
-                Ok(result) => result,
-                Err(()) => {
-                    send_subscription_error(conn, &channel, "Over presence member limit", 403);
-                    return;
-                }
-            };
-
-            let occupied = state
-                .adapter
-                .add_to_channel(app_id, &conn.socket_id, &channel)
                 .await;
-
-            conn.add_channel(channel.clone());
-            conn.set_presence(channel.clone(), user_id.clone(), user_info.clone());
-
-            if state
-                .adapter
-                .is_channel_globally_occupied(app_id, &channel, occupied)
-                .await
-                && let Some(wh) = state.webhooks.as_ref().and_then(|w| w.get(app_id))
-            {
-                wh.send(WebhookEvent::channel_occupied(&channel));
-            }
-
-            let ids: Vec<String> = members.keys().cloned().collect();
-            let hash = serde_json::json!(members);
-
-            conn.send(&ServerMessage::presence_subscription_succeeded(
-                &channel,
-                &ids,
-                &hash,
-                members.len(),
-            ));
-
-            if is_new_member {
-                let added = ServerMessage::member_added(&channel, &user_id, &user_info);
-                state
-                    .adapter
-                    .send_to_channel(
-                        app_id,
-                        &channel,
-                        bytes::Bytes::from(added.to_json()),
-                        Some(&conn.socket_id),
-                    )
-                    .await;
-
-                if let Some(wh) = state.webhooks.as_ref().and_then(|w| w.get(app_id)) {
-                    wh.send(WebhookEvent::member_added(&channel, &user_id));
-                }
-            }
-
-            if kind.is_cache() {
-                replay_cache(state, conn, &channel).await;
+            if let Some(wh) = webhook {
+                wh.send(WebhookEvent::member_added(channel, &join.user_id));
             }
         }
+    } else {
+        crate::webhook::send_subscription_count(
+            state,
+            app_id,
+            channel,
+            conn.app.enable_subscription_count_webhook,
+        )
+        .await;
+    }
+
+    if kind.is_cache() {
+        replay_cache(state, conn, channel).await;
     }
 }
 

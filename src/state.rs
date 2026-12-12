@@ -45,10 +45,10 @@ impl AppState {
         let apps: Vec<Arc<crate::app::App>> = config
             .apps
             .iter()
-            .map(|c| Arc::new(crate::app::App::from(c.clone())))
+            .filter(|app| app.webhook_url.is_some())
+            .map(|app| Arc::new(crate::app::App::from(app.clone())))
             .collect();
-        let has_webhooks = apps.iter().any(|a| a.webhook_url.is_some());
-        let webhooks = if has_webhooks {
+        let webhooks = if !apps.is_empty() {
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

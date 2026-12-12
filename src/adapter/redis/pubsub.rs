@@ -100,11 +100,6 @@ pub struct RedisPubSub {
     pub(crate) metrics: Arc<Metrics>,
 }
 
-struct BroadcastWork {
-    sender_node: String,
-    payload: BroadcastMessage,
-}
-
 struct ResponseWork {
     target_node: String,
     response: Response,
@@ -152,9 +147,17 @@ impl RedisPubSub {
         sender_node: &str,
         message: &BroadcastMessage,
     ) -> Result<(), redis::RedisError> {
+        self.publish_owned(sender_node, message.clone()).await
+    }
+
+    pub(super) async fn publish_owned(
+        &self,
+        sender_node: &str,
+        message: BroadcastMessage,
+    ) -> Result<(), redis::RedisError> {
         let envelope = PubSubEnvelope {
             sender_node: sender_node.to_string(),
-            payload: PubSubPayload::Broadcast(message.clone()),
+            payload: PubSubPayload::Broadcast(message),
         };
         let json = serde_json::to_string(&envelope).unwrap_or_default();
         self.broadcast_conn
@@ -258,7 +261,7 @@ impl RedisPubSub {
     }
 
     pub(super) async fn listen_weak(self: Arc<Self>, adapter: Weak<super::RedisAdapter>) {
-        let (fanout_tx, mut fanout_rx) = mpsc::channel::<BroadcastWork>(1024);
+        let (fanout_tx, mut fanout_rx) = mpsc::channel::<BroadcastMessage>(1024);
         let (resp_tx, mut resp_rx) = mpsc::channel::<ResponseWork>(1024);
 
         let adapter_fan = adapter.clone();
@@ -267,9 +270,7 @@ impl RedisPubSub {
                 let Some(adapter) = adapter_fan.upgrade() else {
                     return;
                 };
-                adapter
-                    .handle_broadcast(&work.sender_node, &work.payload)
-                    .await;
+                adapter.deliver_broadcast(work).await;
             }
         });
         let responder = self.clone();
@@ -341,7 +342,7 @@ impl RedisPubSub {
         broadcast_ch: &str,
         request_ch: &str,
         response_ch: &str,
-        fanout_tx: &mpsc::Sender<BroadcastWork>,
+        fanout_tx: &mpsc::Sender<BroadcastMessage>,
         resp_tx: &mpsc::Sender<ResponseWork>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = redis::Client::open(self.redis_url.as_str())?;
@@ -404,18 +405,12 @@ impl RedisPubSub {
 
             match msg {
                 Ok(Some(msg)) => {
-                    let payload: String = match msg.get_payload() {
-                        Ok(p) => p,
-                        Err(e) => {
-                            warn!("Failed to get message payload: {}", e);
-                            continue;
-                        }
-                    };
+                    let payload = msg.get_payload_bytes();
                     if payload.is_empty() {
                         continue;
                     }
 
-                    let envelope: PubSubEnvelope = match serde_json::from_str(&payload) {
+                    let envelope: PubSubEnvelope = match serde_json::from_slice(payload) {
                         Ok(e) => e,
                         Err(e) => {
                             warn!("Failed to deserialize pub/sub message: {}", e);
@@ -434,10 +429,7 @@ impl RedisPubSub {
                             debug!("Heartbeat received from {}", envelope.sender_node);
                         }
                         PubSubPayload::Broadcast(broadcast) => {
-                            match fanout_tx.try_send(BroadcastWork {
-                                sender_node: envelope.sender_node,
-                                payload: broadcast,
-                            }) {
+                            match fanout_tx.try_send(broadcast) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     self.metrics

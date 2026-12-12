@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     // Load config
-    let mut config = if let Some(path) = &cli.config {
+    let config = if let Some(path) = &cli.config {
         Config::load(path).unwrap_or_else(|e| {
             eprintln!("Error: Could not load config file '{}': {}", path, e);
             std::process::exit(1);
@@ -48,19 +48,6 @@ async fn main() -> anyhow::Result<()> {
         config.host,
         config.port
     );
-
-    if config.apps.is_empty() {
-        if cli.config.is_some() {
-            eprintln!("Error: config file has no [[apps]] entries");
-            std::process::exit(1);
-        }
-        info!("No apps configured, using default app on loopback (secret not logged)");
-        config.apps.push(rushsocket::config::AppConfig::default());
-    }
-    if let Err(e) = config.validate() {
-        eprintln!("Error: invalid config: {e}");
-        std::process::exit(1);
-    }
 
     for app in &config.apps {
         info!("App registered: id={}, key={}", app.id, app.key);

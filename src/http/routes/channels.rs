@@ -4,69 +4,38 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
 
-use crate::http::auth as http_auth;
-use crate::protocol::channels::ChannelKind;
+use super::{ApiResult, RequestedInfo, authenticate_read, error};
 use crate::state::AppState;
 
 pub async fn list_channels(
     Path(app_id): Path<String>,
     Query(params): Query<BTreeMap<String, String>>,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+) -> ApiResult {
     let path = format!("/apps/{}/channels", app_id);
-    let app = match http_auth::authenticate_app(&state, &app_id, "GET", &path, &params, &[]) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
+    authenticate_read(&state, &app_id, &path, &params)?;
 
-    // Rate limit check
-    if !state
-        .rate_limiter
-        .check_read_request(&app_id, app.max_read_req_per_sec)
-    {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "Rate limit exceeded"})),
-        );
-    }
-
-    let filter_prefix = params.get("filter_by_prefix").cloned();
-    let info_attrs: Vec<String> = params
+    let filter_prefix = params.get("filter_by_prefix");
+    let info = params
         .get("info")
-        .map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
+        .map(|s| RequestedInfo::parse(s))
         .unwrap_or_default();
 
     // Pusher compat: user_count is only allowed when filtering by presence- prefix
-    if info_attrs.contains(&"user_count".to_string()) {
-        let is_presence_prefix = filter_prefix
-            .as_deref()
-            .map(|p| p.starts_with("presence-"))
-            .unwrap_or(false);
-        if !is_presence_prefix {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(
-                    serde_json::json!({"error": "user_count is only available for presence channels (use filter_by_prefix=presence-)"}),
-                ),
-            );
-        }
+    if info.user_count && !filter_prefix.is_some_and(|p| p.starts_with("presence-")) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "user_count is only available for presence channels (use filter_by_prefix=presence-)",
+        ));
     }
 
-    let channels = state.adapter.get_channels(&app_id).await;
-    let filtered: Vec<String> = channels
-        .into_iter()
-        .filter(|channel| {
-            filter_prefix
-                .as_ref()
-                .map(|prefix| channel.starts_with(prefix.as_str()))
-                .unwrap_or(true)
-        })
-        .collect();
+    let mut filtered = state.adapter.get_channels(&app_id).await;
+    if let Some(prefix) = filter_prefix {
+        filtered.retain(|ch| ch.starts_with(prefix));
+    }
 
-    let want_sub = info_attrs.iter().any(|v| v == "subscription_count");
-    let counts = if want_sub {
+    let counts = if info.subscription_count {
         state
             .adapter
             .get_channel_socket_counts(&app_id, &filtered)
@@ -78,29 +47,12 @@ pub async fn list_channels(
     let mut result = serde_json::Map::new();
 
     for channel in filtered {
-        let mut info = serde_json::Map::new();
-
-        if want_sub {
-            let count = counts.get(&channel).copied().unwrap_or(0);
-            info.insert("subscription_count".to_string(), serde_json::json!(count));
-        }
-
-        if info_attrs.contains(&"user_count".to_string()) {
-            let kind = ChannelKind::from_name(&channel);
-            if kind.is_presence() {
-                let count = state
-                    .adapter
-                    .get_presence_user_count(&app_id, &channel)
-                    .await;
-                info.insert("user_count".to_string(), serde_json::json!(count));
-            }
-        }
-
-        result.insert(channel, serde_json::Value::Object(info));
+        let count = counts.get(&channel).copied().unwrap_or(0);
+        let fields = info.for_channel(&state, &app_id, &channel, count).await;
+        result.insert(channel, fields);
     }
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({"channels": result})),
-    )
+    let mut response = serde_json::json!({});
+    response["channels"] = result.into();
+    Ok(Json(response))
 }

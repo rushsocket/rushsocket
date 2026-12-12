@@ -189,6 +189,7 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
         .await
         .unwrap();
     assert!(!new_alice);
+    assert_eq!(a.get_presence_user_count(APP, CHANNEL).await, 2);
     let weak = Arc::downgrade(&lost);
     drop(lost);
     timeout(Duration::from_secs(1), async {

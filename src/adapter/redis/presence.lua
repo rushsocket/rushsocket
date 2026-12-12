@@ -15,7 +15,7 @@ local function save(roster)
 end
 
 local roster
-if mode ~= 'read' then
+if mode ~= 'read' and mode ~= 'count' then
     roster = cjson.decode(ARGV[3])
     save(roster)
     if mode == 'refresh' then return 1 end
@@ -35,6 +35,7 @@ for _, key in ipairs(redis.call('SMEMBERS', index)) do
     end
 end
 
+if mode == 'count' then return count end
 local user = ARGV[4]
 if mode == 'remove' then return members[user] and 0 or 1 end
 local is_new = 0

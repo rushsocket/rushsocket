@@ -332,11 +332,21 @@ impl WebhookEvent {
         socket_id: &str,
         user_id: Option<&str>,
     ) -> Self {
+        Self::client_event_json(channel, event_name, data.to_string(), socket_id, user_id)
+    }
+
+    pub(crate) fn client_event_json(
+        channel: &str,
+        event_name: &str,
+        data: String,
+        socket_id: &str,
+        user_id: Option<&str>,
+    ) -> Self {
         Self {
             name: "client_event".to_string(),
             channel: channel.to_string(),
             user_id: user_id.map(|s| s.to_string()),
-            data: Some(data.to_string()),
+            data: Some(data),
             event: Some(event_name.to_string()),
             socket_id: Some(socket_id.to_string()),
             subscription_count: None,

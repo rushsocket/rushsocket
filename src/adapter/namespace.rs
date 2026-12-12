@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use tracing::warn;
+use serde_json::Value;
 
 use crate::websocket::connection::WsConnection;
+
+type PresenceMembers = HashMap<String, (Value, HashSet<String>)>;
 
 /// A namespace holds per-app state: all sockets, channel memberships, and presence data.
 pub struct Namespace {
@@ -19,7 +21,7 @@ pub struct Namespace {
     /// socket_id -> set of channels (reverse index for O(1) disconnect cleanup)
     socket_channels: DashMap<Arc<str>, HashSet<String>>,
     /// channel -> (user_id -> (user_info, set of socket_ids for this user))
-    pub presence: DashMap<String, HashMap<String, (serde_json::Value, HashSet<String>)>>,
+    pub presence: DashMap<String, PresenceMembers>,
     /// user_id -> set of socket_ids (for user-level operations)
     pub users: DashMap<String, HashSet<String>>,
 }
@@ -89,14 +91,7 @@ impl Namespace {
 
         if let Some((_, channels)) = self.socket_channels.remove(socket_id) {
             for ch in channels {
-                if self
-                    .channels
-                    .remove_if_mut(&ch, |_, sockets| {
-                        sockets.remove(socket_id);
-                        sockets.is_empty()
-                    })
-                    .is_some()
-                {
+                if self.remove_channel_member(socket_id, &ch) {
                     vacated.push(ch);
                 }
             }
@@ -123,14 +118,17 @@ impl Namespace {
         was_empty
     }
 
-    pub fn remove_from_channel(&self, socket_id: &str, channel: &str) -> bool {
-        let vacated = self
-            .channels
+    fn remove_channel_member(&self, socket_id: &str, channel: &str) -> bool {
+        self.channels
             .remove_if_mut(channel, |_, sockets| {
                 sockets.remove(socket_id);
                 sockets.is_empty()
             })
-            .is_some();
+            .is_some()
+    }
+
+    pub fn remove_from_channel(&self, socket_id: &str, channel: &str) -> bool {
+        let vacated = self.remove_channel_member(socket_id, channel);
         if let Some(mut chans) = self.socket_channels.get_mut(socket_id) {
             chans.remove(channel);
         }
@@ -138,24 +136,20 @@ impl Namespace {
     }
 
     pub fn send_to_channel(&self, channel: &str, message: Bytes, excepting_id: Option<&str>) {
-        let recipients: Vec<Arc<WsConnection>> = {
-            let Some(members) = self.channels.get(channel) else {
-                return;
-            };
-            members
-                .iter()
-                .filter(|(sid, _)| Some(sid.as_ref()) != excepting_id)
-                .map(|(_, conn)| Arc::clone(conn))
-                .collect()
+        // Snapshot the recipients so enqueueing never holds the channel lock.
+        let Some(members) = self.channels.get(channel) else {
+            return;
         };
-        for conn in recipients {
-            let already_closing = conn.should_close();
-            if !conn.send_raw(message.clone()) && !already_closing {
-                warn!(
-                    socket_id = conn.socket_id.as_ref(),
-                    channel, "Slow consumer: outbound buffer full, connection will be closed"
-                );
+        let mut recipients = Vec::with_capacity(members.len());
+        for (sid, conn) in members.iter() {
+            if Some(sid.as_ref()) != excepting_id {
+                recipients.push(Arc::clone(conn));
             }
+        }
+        drop(members);
+
+        for conn in recipients {
+            conn.send_raw_on(message.clone(), Some(channel));
         }
     }
 
@@ -171,16 +165,35 @@ impl Namespace {
         self.channels.get(channel).map(|s| s.len()).unwrap_or(0)
     }
 
-    pub fn get_presence_members(&self, channel: &str) -> HashMap<String, serde_json::Value> {
+    fn snapshot(members: &PresenceMembers) -> HashMap<String, Value> {
+        members
+            .iter()
+            .map(|(id, (info, _))| (id.clone(), info.clone()))
+            .collect()
+    }
+
+    pub fn get_presence_members(&self, channel: &str) -> HashMap<String, Value> {
         self.presence
             .get(channel)
-            .map(|members| {
-                members
-                    .iter()
-                    .map(|(uid, (info, _))| (uid.clone(), info.clone()))
-                    .collect()
-            })
+            .map(|members| Self::snapshot(&members))
             .unwrap_or_default()
+    }
+
+    fn insert_presence_socket(
+        members: &mut PresenceMembers,
+        socket_id: &str,
+        user_id: &str,
+        user_info: &Value,
+    ) -> bool {
+        if let Some((_, sockets)) = members.get_mut(user_id) {
+            sockets.insert(socket_id.to_owned());
+            return false;
+        }
+        members.insert(
+            user_id.to_owned(),
+            (user_info.clone(), HashSet::from([socket_id.to_owned()])),
+        );
+        true
     }
 
     pub fn add_presence_member(
@@ -188,21 +201,10 @@ impl Namespace {
         channel: &str,
         socket_id: &str,
         user_id: &str,
-        user_info: &serde_json::Value,
+        user_info: &Value,
     ) -> bool {
-        let mut channel_presence = self.presence.entry(channel.to_string()).or_default();
-        let is_new = !channel_presence.contains_key(user_id);
-        channel_presence
-            .entry(user_id.to_string())
-            .and_modify(|(_, sockets)| {
-                sockets.insert(socket_id.to_string());
-            })
-            .or_insert_with(|| {
-                let mut sockets = HashSet::new();
-                sockets.insert(socket_id.to_string());
-                (user_info.clone(), sockets)
-            });
-        is_new
+        let mut members = self.presence.entry(channel.to_owned()).or_default();
+        Self::insert_presence_socket(&mut members, socket_id, user_id, user_info)
     }
 
     /// Atomically check the presence member limit, add a member, and return the current members.
@@ -215,30 +217,20 @@ impl Namespace {
         channel: &str,
         socket_id: &str,
         user_id: &str,
-        user_info: &serde_json::Value,
+        user_info: &Value,
         max_members: usize,
-    ) -> Result<(bool, HashMap<String, serde_json::Value>), ()> {
-        let mut channel_presence = self.presence.entry(channel.to_string()).or_default();
-        let already_present = channel_presence.contains_key(user_id);
-        if !already_present && channel_presence.len() >= max_members {
+    ) -> Result<(bool, HashMap<String, Value>), ()> {
+        // A disabled room must not allocate a permanent empty roster on rejection.
+        let mut members = if max_members == 0 {
+            self.presence.get_mut(channel).ok_or(())?
+        } else {
+            self.presence.entry(channel.to_owned()).or_default()
+        };
+        if members.len() >= max_members && !members.contains_key(user_id) {
             return Err(());
         }
-        channel_presence
-            .entry(user_id.to_string())
-            .and_modify(|(_, sockets)| {
-                sockets.insert(socket_id.to_string());
-            })
-            .or_insert_with(|| {
-                let mut sockets = HashSet::new();
-                sockets.insert(socket_id.to_string());
-                (user_info.clone(), sockets)
-            });
-        // Snapshot members while we still hold the guard
-        let members: HashMap<String, serde_json::Value> = channel_presence
-            .iter()
-            .map(|(uid, (info, _))| (uid.clone(), info.clone()))
-            .collect();
-        Ok((!already_present, members))
+        let is_new = Self::insert_presence_socket(&mut members, socket_id, user_id, user_info);
+        Ok((is_new, Self::snapshot(&members)))
     }
 
     pub fn remove_presence_member(&self, channel: &str, socket_id: &str, user_id: &str) -> bool {
@@ -297,36 +289,38 @@ impl Namespace {
 mod tests {
     use super::*;
     use crate::app::App;
+    use crate::config::AppConfig;
     use tokio::sync::mpsc;
 
+    fn socket(socket_id: &str, capacity: usize) -> (Arc<WsConnection>, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let app = Arc::new(App::from(AppConfig::default()));
+        (
+            Arc::new(WsConnection::new(Arc::from(socket_id), app, tx)),
+            rx,
+        )
+    }
+
     fn make_conn(socket_id: &str) -> Arc<WsConnection> {
-        let (tx, _rx) = mpsc::channel(512);
-        let app = Arc::new(App {
-            id: "test-app".to_string(),
-            key: "test-key".to_string(),
-            secret: "test-secret".to_string(),
-            enabled: true,
-            client_event_mode: "all".to_string(),
-            enable_user_authentication: true,
-            max_connections: -1,
-            max_backend_events_per_sec: -1,
-            max_client_events_per_sec: -1,
-            max_read_req_per_sec: -1,
-            max_presence_members_per_channel: 200,
-            max_presence_member_size_in_kb: 2,
-            max_channel_name_length: 256,
-            max_event_channels_at_once: 200,
-            max_event_name_length: 256,
-            max_event_payload_in_kb: 32,
-            max_event_batch_size: 20,
-            enable_cache_channels: true,
-            allowed_origins: vec![],
-            max_message_size_in_kb: 40,
-            webhook_url: None,
-            webhook_batch_ms: 1000,
-            enable_subscription_count_webhook: false,
-        });
-        Arc::new(WsConnection::new(Arc::from(socket_id), app, tx))
+        socket(socket_id, 512).0
+    }
+
+    #[test]
+    fn full_queue_closes_only_the_slow_recipient() {
+        let ns = Namespace::new();
+        let (slow, _slow_rx) = socket("1.1", 1);
+        let (fast, mut fast_rx) = socket("2.2", 2);
+        for conn in [&slow, &fast] {
+            ns.add_socket(conn.clone());
+            ns.add_to_channel(&conn.socket_id, "room");
+        }
+        ns.send_to_channel("room", Bytes::from_static(b"one"), None);
+        assert!(!slow.should_close());
+        ns.send_to_channel("room", Bytes::from_static(b"two"), None);
+        assert!(slow.should_close());
+        assert!(!fast.should_close());
+        assert_eq!(fast_rx.try_recv().unwrap(), "one");
+        assert_eq!(fast_rx.try_recv().unwrap(), "two");
     }
 
     #[test]
@@ -401,6 +395,19 @@ mod tests {
         let vacated = ns.remove_socket("1.1");
         assert_eq!(vacated.len(), 2);
         assert!(ns.get_channels().is_empty());
+    }
+
+    #[test]
+    fn presence_limits_reject_new_users_without_leaving_empty_rosters() {
+        let ns = Namespace::new();
+        let join =
+            |socket, id, limit| ns.try_add_presence_member("ch", socket, id, &Value::Null, limit);
+        assert!(join("1", "alice", 0).is_err());
+        assert!(ns.presence.is_empty());
+        assert!(join("1", "alice", 1).unwrap().0);
+        assert!(!join("2", "alice", 1).unwrap().0);
+        assert!(join("3", "bob", 1).is_err());
+        assert_eq!(ns.get_presence_user_count("ch"), 1);
     }
 
     #[test]

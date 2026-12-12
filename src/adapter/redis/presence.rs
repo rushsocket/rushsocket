@@ -9,7 +9,7 @@ pub(super) type Members = HashMap<String, Value>;
 type Reply = (i64, HashMap<String, String>);
 
 impl RedisAdapter {
-    fn presence_command(&self, app: &str, channel: &str, operation: &str) -> Cmd {
+    pub(super) fn presence_command(&self, app: &str, channel: &str, operation: &str) -> Cmd {
         let index = format!("{}:presence_nodes:{app}:{channel}", self.prefix);
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(include_str!("presence.lua"))

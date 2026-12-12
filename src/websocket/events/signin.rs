@@ -5,16 +5,6 @@ use crate::protocol::messages::{ClientMessage, ServerMessage};
 use crate::state::AppState;
 use crate::websocket::connection::{UserInfo, WsConnection};
 
-fn extract_data(msg: &ClientMessage) -> Option<serde_json::Map<String, serde_json::Value>> {
-    if let Some(obj) = msg.data.as_object() {
-        return Some(obj.clone());
-    }
-    if let Some(s) = msg.data.as_str() {
-        return serde_json::from_str(s).ok();
-    }
-    None
-}
-
 pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &ClientMessage) {
     if !conn.app.enable_user_authentication {
         conn.send(&ServerMessage::error(
@@ -24,7 +14,7 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         return;
     }
 
-    let data = match extract_data(msg) {
+    let data = match msg.data_object() {
         Some(d) => d,
         None => {
             conn.send(&ServerMessage::error("Invalid signin data", Some(4009)));
@@ -33,7 +23,7 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
     };
 
     let auth_str = match data.get("auth").and_then(|v| v.as_str()) {
-        Some(a) => a.to_string(),
+        Some(a) => a,
         None => {
             conn.send(&ServerMessage::error("No auth provided", Some(4009)));
             return;
@@ -41,7 +31,7 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
     };
 
     let user_data_str = match data.get("user_data").and_then(|v| v.as_str()) {
-        Some(d) => d.to_string(),
+        Some(d) => d,
         None => {
             conn.send(&ServerMessage::error("No user_data provided", Some(4009)));
             return;
@@ -52,8 +42,8 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         &conn.app.key,
         &conn.app.secret,
         &conn.socket_id,
-        &user_data_str,
-        &auth_str,
+        user_data_str,
+        auth_str,
     ) {
         conn.send(&ServerMessage::error(
             "Signin authentication failed",
@@ -62,7 +52,7 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         return;
     }
 
-    let user_data: serde_json::Value = match serde_json::from_str(&user_data_str) {
+    let user_data: serde_json::Value = match serde_json::from_str(user_data_str) {
         Ok(d) => d,
         Err(_) => {
             conn.send(&ServerMessage::error("Invalid user_data JSON", Some(4009)));
@@ -70,11 +60,7 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         }
     };
 
-    let user_id = match user_data.get("id").and_then(|v| {
-        v.as_str()
-            .map(|s| s.to_string())
-            .or_else(|| v.as_i64().map(|n| n.to_string()))
-    }) {
+    let user_id = match user_data.get("id").and_then(super::user_id) {
         Some(id) => id,
         None => {
             conn.send(&ServerMessage::error(
@@ -85,15 +71,10 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         }
     };
 
-    let previous = {
-        let mut guard = conn.user.lock();
-        let prev = guard.clone();
-        *guard = Some(UserInfo {
-            id: user_id.clone(),
-            user_data: user_data.clone(),
-        });
-        prev
-    };
+    let previous = conn.user.lock().replace(UserInfo {
+        id: user_id.clone(),
+        user_data,
+    });
     if let Some(prev) = previous
         && prev.id != user_id
     {
@@ -107,5 +88,5 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         .add_user(&conn.app.id, &user_id, &conn.socket_id)
         .await;
 
-    conn.send(&ServerMessage::signin_success(&user_data_str));
+    conn.send(&ServerMessage::signin_success(user_data_str));
 }

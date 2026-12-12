@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use rushsocket::config::Config;
 use rushsocket::server::build_app;
 use rushsocket::state::AppState;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -237,6 +237,104 @@ async fn client_event_on_private_is_forwarded() {
     let fwd = recv_json(&mut b).await;
     assert_eq!(fwd["event"], "client-hello");
     assert_eq!(fwd["channel"], "private-chat");
+    assert_eq!(fwd["data"], "hi");
+
+    let event = json!({"event":"client-update", "channel":"private-chat",
+                        "data":{"list":[false, null, "hi\n\"there\"", 3]}});
+    a.send(Message::text(event.to_string())).await.unwrap();
+    assert_eq!(recv_json(&mut b).await, event);
+}
+
+#[tokio::test]
+async fn multi_channel_trigger_preserves_data_exclusion_and_cache_replay() {
+    let srv = spawn_server(Config::default()).await;
+    let (_, mut a) = connect_ws(&srv.ws).await;
+    let (est, mut b) = connect_ws(&srv.ws).await;
+    let room = json!({"channel":"room"}).to_string();
+    for ws in [&mut a, &mut b] {
+        let sub = json!({"event":"pusher:subscribe","data":room});
+        ws.send(Message::text(sub.to_string())).await.unwrap();
+        assert_eq!(
+            recv_json(ws).await["event"],
+            "pusher_internal:subscription_succeeded"
+        );
+    }
+
+    let data = "quotes \" \n and \\ and 雪";
+    let body = json!({
+        "name":"test", "data":data, "channels":["room","cache-other","room"],
+        "socket_id":socket_id_from_established(&est), "info":"subscription_count, user_count"
+    });
+    let result = post(&srv.http, "events", &body.to_string(), &[])
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"channels":{"room":{"subscription_count":2},"cache-other":{"subscription_count":0}}})
+    );
+    assert_eq!(
+        recv_json(&mut a).await,
+        json!({"event":"test","channel":"room","data":data})
+    );
+
+    // Pongs must be next on both sockets, with no duplicate or excluded event.
+    for ws in [&mut a, &mut b] {
+        let unsub = json!({"event":"pusher:unsubscribe","data":room});
+        ws.send(Message::text(unsub.to_string())).await.unwrap();
+        ws.send(Message::text(r#"{"event":"pusher:ping"}"#))
+            .await
+            .unwrap();
+        assert_eq!(recv_json(ws).await["event"], "pusher:pong");
+    }
+    assert_eq!(
+        srv.state
+            .adapter
+            .get_channel_socket_count(APP_ID, "room")
+            .await,
+        0
+    );
+    a.send(Message::text(
+        r#"{"event":"pusher:subscribe","data":{"channel":"cache-other"}}"#,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_json(&mut a).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
+    assert_eq!(
+        recv_json(&mut a).await,
+        json!({"event":"test","channel":"cache-other","data":data})
+    );
+}
+
+#[tokio::test]
+async fn batch_info_preserves_order_and_per_event_overrides() {
+    let srv = spawn_server(Config::default()).await;
+    let body = json!({"batch":[
+        {"name":"first","channel":"public","data":"one"},
+        {"name":"second","channel":"public","data":"two","info":"user_count"},
+        {"name":"third","channel":"presence-room","data":"three","info":"user_count"}
+    ]})
+    .to_string();
+    let query = [("info", "subscription_count".to_owned())];
+    let result = post(&srv.http, "batch_events", &body, &query)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"batch":[{"subscription_count":0},{},{"user_count":0}]})
+    );
+    let result = post(&srv.http, "batch_events", &body, &[])
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result, json!({"batch":[{},{},{"user_count":0}]}));
 }
 
 #[tokio::test]
@@ -531,9 +629,15 @@ async fn trigger_status(base: &str, body: &str) -> u16 {
 }
 
 async fn post_status(base: &str, route: &str, body: &str) -> u16 {
+    post(base, route, body, &[]).await.status().as_u16()
+}
+
+async fn post(base: &str, route: &str, body: &str, extra: &[(&str, String)]) -> reqwest::Response {
     let path = format!("/apps/{APP_ID}/{route}");
     let md5 = rushsocket::http::auth::body_md5(body.as_bytes());
-    let qs = sign_query("POST", &path, &[("body_md5", md5)]);
+    let mut params = extra.to_vec();
+    params.push(("body_md5", md5));
+    let qs = sign_query("POST", &path, &params);
     reqwest::Client::new()
         .post(format!("{base}{path}?{qs}"))
         .header("content-type", "application/json")
@@ -541,8 +645,6 @@ async fn post_status(base: &str, route: &str, body: &str) -> u16 {
         .send()
         .await
         .unwrap()
-        .status()
-        .as_u16()
 }
 
 #[tokio::test]

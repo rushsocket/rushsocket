@@ -30,13 +30,16 @@ impl Default for LocalAdapter {
 
 impl LocalAdapter {
     fn get_or_create_ns(&self, app_id: &str) -> Arc<Namespace> {
+        if let Some(ns) = self.get_ns(app_id) {
+            return ns;
+        }
         self.namespaces
             .entry(app_id.to_string())
             .or_insert_with(|| Arc::new(Namespace::new()))
             .clone()
     }
 
-    fn get_ns(&self, app_id: &str) -> Option<Arc<Namespace>> {
+    pub(super) fn get_ns(&self, app_id: &str) -> Option<Arc<Namespace>> {
         self.namespaces.get(app_id).map(|ns| ns.clone())
     }
 
@@ -146,6 +149,23 @@ impl Adapter for LocalAdapter {
         self.get_ns(app_id)
             .map(|ns| ns.get_channel_socket_count(channel))
             .unwrap_or(0)
+    }
+
+    async fn get_channel_socket_counts(
+        &self,
+        app_id: &str,
+        channels: &[String],
+    ) -> HashMap<String, usize> {
+        let ns = self.get_ns(app_id);
+        channels
+            .iter()
+            .map(|channel| {
+                let count = ns
+                    .as_ref()
+                    .map_or(0, |ns| ns.get_channel_socket_count(channel));
+                (channel.clone(), count)
+            })
+            .collect()
     }
 
     async fn get_presence_members(

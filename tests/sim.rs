@@ -429,6 +429,13 @@ async fn scenario_presence_room(srv: &TestServer) {
     let ack_b = bob.subscribe_presence("presence-room", "bob").await;
     let data_b: Value = serde_json::from_str(ack_b["data"].as_str().unwrap()).unwrap();
     assert_eq!(data_b["presence"]["count"], 2);
+    let ids = data_b["presence"]["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&json!("alice")) && ids.contains(&json!("bob")));
+    assert_eq!(
+        data_b["presence"]["hash"],
+        json!({"alice":{"name":"alice"}, "bob":{"name":"bob"}})
+    );
 
     let added = recv_event(&mut alice.ws, "pusher_internal:member_added").await;
     let added_data: Value = serde_json::from_str(added["data"].as_str().unwrap()).unwrap();

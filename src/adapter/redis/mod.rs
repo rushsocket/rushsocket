@@ -127,26 +127,30 @@ impl RedisAdapter {
     }
 
     /// Collect local stats for this node (per-app connection counts and channel socket counts).
-    async fn collect_local_stats(&self) -> serde_json::Value {
-        let app_ids = self.local.get_app_ids();
+    fn collect_local_stats(&self) -> serde_json::Value {
         let mut apps = serde_json::Map::new();
-        for app_id in app_ids {
-            let connections = self.local.get_connection_count(&app_id).await;
-            let channels = self.local.get_channels(&app_id).await;
-            let mut ch_map = serde_json::Map::new();
-            for ch in &channels {
-                let count = self.local.get_channel_socket_count(&app_id, ch).await;
-                ch_map.insert(ch.clone(), serde_json::json!(count));
-            }
-            apps.insert(
-                app_id,
-                serde_json::json!({
-                    "connections": connections,
-                    "channels": ch_map,
-                }),
-            );
+        for app_id in self.local.get_app_ids() {
+            let Some(ns) = self.local.get_ns(&app_id) else {
+                continue;
+            };
+            let channels = ns
+                .channels
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().len().into()))
+                .collect();
+            let mut stats = serde_json::json!({"connections": ns.get_connection_count()});
+            stats["channels"] = serde_json::Value::Object(channels);
+            apps.insert(app_id, stats);
         }
-        serde_json::json!(apps)
+        serde_json::Value::Object(apps)
+    }
+
+    fn remote_socket_count(stats: &[serde_json::Value], app_id: &str, channel: &str) -> usize {
+        stats
+            .iter()
+            .filter_map(|node| node.get(app_id)?.get("channels")?.get(channel)?.as_u64())
+            .map(|count| count as usize)
+            .sum()
     }
 
     /// Read stats from all known remote nodes via Redis.
@@ -181,7 +185,7 @@ impl RedisAdapter {
     }
 
     async fn write_heartbeat(&self) -> Result<(), redis::RedisError> {
-        let stats = self.collect_local_stats().await;
+        let stats = self.collect_local_stats();
         let mut conn = self.cmd_conn.clone();
         conn.set_ex::<_, _, ()>(self.node_stats_key(&self.node_id), stats.to_string(), 15)
             .await?;
@@ -273,10 +277,12 @@ impl RedisAdapter {
 
     /// Handle an incoming broadcast message from another node.
     pub async fn handle_broadcast(&self, sender_node: &str, payload: &pubsub::BroadcastMessage) {
-        if sender_node == self.node_id {
-            return; // Skip own messages
+        if sender_node != self.node_id {
+            self.deliver_broadcast(payload.clone()).await;
         }
+    }
 
+    async fn deliver_broadcast(&self, payload: pubsub::BroadcastMessage) {
         match payload {
             pubsub::BroadcastMessage::ChannelMessage {
                 app_id,
@@ -284,18 +290,19 @@ impl RedisAdapter {
                 message,
                 excepting_id,
             } => {
-                // Deliver to local sockets (String→Bytes is zero-copy ownership transfer)
                 self.local
                     .send_to_channel(
-                        app_id,
-                        channel,
-                        Bytes::from(message.clone()),
+                        &app_id,
+                        &channel,
+                        Bytes::from(message),
                         excepting_id.as_deref(),
                     )
                     .await;
             }
             pubsub::BroadcastMessage::TerminateUser { app_id, user_id } => {
-                self.local.terminate_user_connections(app_id, user_id).await;
+                self.local
+                    .terminate_user_connections(&app_id, &user_id)
+                    .await;
             }
             pubsub::BroadcastMessage::Heartbeat => {
                 // No-op — heartbeats are handled in the subscriber loop
@@ -413,7 +420,7 @@ impl Adapter for RedisAdapter {
             message: message_str.to_string(),
             excepting_id: excepting_id.map(|s| s.to_string()),
         };
-        let published = self.pubsub.publish(&self.node_id, &broadcast).await;
+        let published = self.pubsub.publish_owned(&self.node_id, broadcast).await;
         // Send to local sockets (Bytes refcount shared across recipients)
         self.local
             .send_to_channel(app_id, channel, message, excepting_id)
@@ -461,11 +468,9 @@ impl Adapter for RedisAdapter {
     }
 
     async fn get_channel_socket_count(&self, app_id: &str, channel: &str) -> usize {
-        self.get_channel_socket_counts(app_id, &[channel.to_string()])
-            .await
-            .get(channel)
-            .copied()
-            .unwrap_or(0)
+        let remote_stats = self.read_remote_stats().await;
+        let local = self.local.get_channel_socket_count(app_id, channel).await;
+        local + Self::remote_socket_count(&remote_stats, app_id, channel)
     }
 
     async fn get_channel_socket_counts(
@@ -473,21 +478,15 @@ impl Adapter for RedisAdapter {
         app_id: &str,
         channels: &[String],
     ) -> HashMap<String, usize> {
-        let remote_stats = self.read_remote_stats().await;
-        let mut out = HashMap::with_capacity(channels.len());
-        for ch in channels {
-            let local_count = self.local.get_channel_socket_count(app_id, ch).await;
-            let remote_count: usize = remote_stats
-                .iter()
-                .filter_map(|s| s.get(app_id))
-                .filter_map(|a| a["channels"].as_object())
-                .filter_map(|m| m.get(ch))
-                .filter_map(|c| c.as_u64())
-                .map(|c| c as usize)
-                .sum();
-            out.insert(ch.clone(), local_count + remote_count);
+        if channels.is_empty() {
+            return HashMap::new();
         }
-        out
+        let remote_stats = self.read_remote_stats().await;
+        let mut counts = self.local.get_channel_socket_counts(app_id, channels).await;
+        for (channel, count) in &mut counts {
+            *count += Self::remote_socket_count(&remote_stats, app_id, channel);
+        }
+        counts
     }
 
     async fn get_presence_members(
@@ -547,7 +546,17 @@ impl Adapter for RedisAdapter {
     }
 
     async fn get_presence_user_count(&self, app_id: &str, channel: &str) -> usize {
-        self.get_presence_members(app_id, channel).await.len()
+        match self
+            .presence_command(app_id, channel, "count")
+            .query_async(&mut self.cmd_conn.clone())
+            .await
+        {
+            Ok(count) => count,
+            Err(e) => {
+                warn!("Redis presence count failed: {e}");
+                self.local.get_presence_user_count(app_id, channel).await
+            }
+        }
     }
 
     async fn get_sockets_for_user(&self, app_id: &str, user_id: &str) -> Vec<Arc<WsConnection>> {

@@ -53,12 +53,25 @@ impl WsConnection {
     }
 
     pub fn send_raw(&self, json: Bytes) -> bool {
-        if self.tx.try_send(json).is_ok() {
-            true
-        } else {
-            self.force_close.cancel();
-            false
+        self.send_raw_on(json, None)
+    }
+
+    pub(crate) fn send_raw_on(&self, json: Bytes, channel: Option<&str>) -> bool {
+        let Err(err) = self.tx.try_send(json) else {
+            return true;
+        };
+        if let mpsc::error::TrySendError::Full(_) = err
+            && let Some(channel) = channel
+            && !self.should_close()
+        {
+            tracing::warn!(
+                socket_id = self.socket_id.as_ref(),
+                channel,
+                "Slow consumer: outbound buffer full, connection will be closed"
+            );
         }
+        self.force_close();
+        false
     }
 
     /// Whether the connection should be forcefully closed (slow consumer or terminated).

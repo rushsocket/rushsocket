@@ -17,7 +17,7 @@ axum = { version = "0.8", features = ["ws"] }
 http-body = "1"
 # Match axum's WebSocket transport to identify frame and message size errors.
 tungstenite = { version = "0.29", default-features = false }
-tower = { version = "0.5", features = ["util", "timeout", "limit", "load-shed"] }
+tower = { version = "0.5", features = ["util", "limit", "load-shed"] }
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 
 # TLS
@@ -26,7 +26,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 
 # Crypto
 hmac = "0.12"
@@ -56,7 +56,7 @@ uuid = { version = "1", features = ["v4"] }
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Async trait
 async-trait = "0.1"
@@ -65,7 +65,7 @@ async-trait = "0.1"
 anyhow = "1"
 
 # HTTP client (webhooks)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # Misc
 rand = "0.10"
@@ -80,12 +80,8 @@ sd-notify = "0.4"
 [dev-dependencies]
 tempfile = "3"
 tokio-tungstenite = "0.29"
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time"] }
-serde_json = "1"
-futures-util = "0.3"
-axum = { version = "0.8", features = ["ws"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+tokio = { version = "1", features = ["process"] }
 
 [profile.release]
 opt-level = 3

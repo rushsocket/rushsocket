@@ -42,6 +42,9 @@ impl LocalRateLimiter {
         if max_per_sec <= 0 {
             return None; // Unlimited
         }
+        if let Some(limiter) = map.get(key) {
+            return Some(Arc::clone(&limiter));
+        }
         let limiter = map
             .entry(key.to_string())
             .or_insert_with(|| {

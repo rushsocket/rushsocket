@@ -5,12 +5,14 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
+use super::{
+    ApiResult, RequestedInfo, error, publish, reserve_events, validate_channel, validate_event,
+};
 use crate::http::auth as http_auth;
-use crate::protocol::channels::ChannelKind;
-use crate::protocol::messages::ServerMessage;
+use crate::protocol::messages::channel_event_json;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -32,171 +34,70 @@ pub async fn trigger(
     Query(params): Query<BTreeMap<String, String>>,
     State(state): State<Arc<AppState>>,
     body: Bytes,
-) -> impl IntoResponse {
+) -> ApiResult {
     let path = format!("/apps/{}/events", app_id);
-    let app = match http_auth::authenticate_app(&state, &app_id, "POST", &path, &params, &body) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
+    let app = http_auth::authenticate_app(&state, &app_id, "POST", &path, &params, &body)?;
+    let req: TriggerRequest = serde_json::from_slice(&body)
+        .map_err(|e| error(StatusCode::BAD_REQUEST, format!("Invalid body: {e}")))?;
 
-    // Parse body
-    let req: TriggerRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("Invalid body: {}", e)})),
-            );
-        }
-    };
-
-    // Determine channels
-    let mut channels: Vec<String> = if let Some(chs) = req.channels {
-        chs
-    } else if let Some(ch) = req.channel {
-        vec![ch]
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "No channels specified"})),
-        );
-    };
+    let mut channels = req
+        .channels
+        .or_else(|| req.channel.map(|ch| vec![ch]))
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "No channels specified"))?;
     if channels.is_empty() {
-        return (
+        return Err(error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Must have at least one channel"})),
-        );
+            "Must have at least one channel",
+        ));
     }
-    {
-        use std::collections::HashSet;
-        let mut seen = HashSet::new();
-        channels.retain(|c| seen.insert(c.clone()));
+    if channels.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(channels.len());
+        channels.retain(|ch| seen.insert(ch.clone()));
     }
     for channel in &channels {
-        if !crate::protocol::channels::is_valid_channel_name(channel)
-            || channel.len() > app.max_channel_name_length
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Invalid channel name"})),
-            );
-        }
+        validate_channel(&app, channel)?;
     }
-
-    // Validate
     if channels.len() > app.max_event_channels_at_once {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Too many channels"})),
-        );
+        return Err(error(StatusCode::BAD_REQUEST, "Too many channels"));
     }
+    validate_event(&app, &req.name, &req.data)?;
+    reserve_events(&state, &app, 1)?;
 
-    if req.name.len() > app.max_event_name_length {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Event name too long"})),
-        );
-    }
-
-    if req.data.len() > app.max_event_payload_in_kb.saturating_mul(1024) {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(
-                serde_json::json!({"error": format!("The data content of this event exceeds the allowed maximum ({})", app.max_event_payload_in_kb.saturating_mul(1024))}),
-            ),
-        );
-    }
-
-    // Rate limit check
-    if !state
-        .rate_limiter
-        .check_backend_event(&app_id, app.max_backend_events_per_sec)
-    {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "Rate limit exceeded"})),
-        );
-    }
-
-    // Parse info parameter (from body or query string)
-    let info_str = req.info.or_else(|| params.get("info").cloned());
-    let want_subscription_count = info_str
-        .as_deref()
-        .map(|s| s.split(',').any(|v| v.trim() == "subscription_count"))
-        .unwrap_or(false);
-    let want_user_count = info_str
-        .as_deref()
-        .map(|s| s.split(',').any(|v| v.trim() == "user_count"))
-        .unwrap_or(false);
-    let want_info = want_subscription_count || want_user_count;
-
-    // Send to each channel and collect info if requested
-    let data_value = serde_json::Value::String(req.data);
-    let mut channels_info = serde_json::Map::new();
-    let counts = if want_subscription_count {
+    let info = req
+        .info
+        .as_ref()
+        .or_else(|| params.get("info"))
+        .map(|s| RequestedInfo::parse(s))
+        .unwrap_or_default();
+    let counts = if info.subscription_count {
         state
             .adapter
             .get_channel_socket_counts(&app_id, &channels)
             .await
     } else {
-        std::collections::HashMap::new()
+        Default::default()
     };
 
-    for channel in &channels {
-        let msg = ServerMessage::channel_event(&req.name, channel, data_value.clone(), None);
-        let msg_json = msg.to_json();
-
-        // Cache for cache channels (only if app has caching enabled)
-        let kind = ChannelKind::from_name(channel);
-        if kind.is_cache() && app.enable_cache_channels {
-            let cache_key = format!("cache:{}:{}", app_id, channel);
-            state
-                .cache
-                .set(&cache_key, &msg_json, state.config.cache_ttl)
-                .await;
-        }
-
-        if let Err(error) = state
-            .adapter
-            .try_send_to_channel(
-                &app_id,
-                channel,
-                bytes::Bytes::from(msg_json),
-                req.socket_id.as_deref(),
-            )
-            .await
-        {
-            tracing::warn!(%error, "Event delivery incomplete");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error": "Event delivery incomplete"})),
-            );
-        }
-
-        // Collect channel info if requested
-        if want_info {
-            let mut ch_info = serde_json::Map::new();
-            if want_subscription_count {
-                let count = counts.get(channel).copied().unwrap_or(0);
-                ch_info.insert("subscription_count".to_string(), serde_json::json!(count));
-            }
-            if want_user_count && kind.is_presence() {
-                let count = state
-                    .adapter
-                    .get_presence_user_count(&app_id, channel)
-                    .await;
-                ch_info.insert("user_count".to_string(), serde_json::json!(count));
-            }
-            channels_info.insert(channel.clone(), serde_json::Value::Object(ch_info));
+    // Escape the data string once for multi-channel delivery. A single channel
+    // can serialize straight into its final frame without a temporary buffer.
+    let encoded = (channels.len() > 1)
+        .then(|| serde_json::value::to_raw_value(&req.data).expect("JSON string"));
+    let mut result = serde_json::Map::new();
+    for channel in channels {
+        let frame = match &encoded {
+            Some(raw) => channel_event_json(&req.name, &channel, raw, None),
+            None => channel_event_json(&req.name, &channel, &req.data, None),
+        };
+        publish(&state, &app, &channel, frame, req.socket_id.as_deref()).await?;
+        if info.subscription_count || info.user_count {
+            let count = counts.get(&channel).copied().unwrap_or(0);
+            let fields = info.for_channel(&state, &app_id, &channel, count).await;
+            result.insert(channel, fields);
         }
     }
-
-    if !channels_info.is_empty() {
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({"channels": channels_info})),
-        )
-    } else {
-        (StatusCode::OK, Json(serde_json::json!({})))
+    let mut response = json!({});
+    if !result.is_empty() {
+        response["channels"] = Value::Object(result);
     }
+    Ok(Json(response))
 }
