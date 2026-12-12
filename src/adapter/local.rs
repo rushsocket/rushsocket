@@ -219,18 +219,8 @@ impl Adapter for LocalAdapter {
         if let Some(ns) = self.get_ns(app_id) {
             let conns = ns.get_sockets_for_user(user_id);
             for conn in conns {
-                // Best-effort: try to send an error frame before closing
-                let msg = bytes::Bytes::from(
-                    crate::protocol::messages::ServerMessage::error(
-                        "Connection terminated by server",
-                        Some(4009),
-                    )
-                    .to_json(),
-                );
-                let _ = conn.tx.try_send(msg);
-                // Force the connection loop to break regardless of whether the
-                // error frame was enqueued (buffer may be full).
-                conn.force_close();
+                // The connection writer sends the terminal frames outside its data queue.
+                conn.terminate();
             }
         }
     }

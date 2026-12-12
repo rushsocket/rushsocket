@@ -1,4 +1,5 @@
 pub mod auth;
+mod metrics;
 pub mod routes;
 
 use std::sync::Arc;
@@ -71,6 +72,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     } else {
         api_routes
     };
+
+    let api_routes = api_routes.route_layer(axum::middleware::from_fn_with_state(
+        state.metrics.clone(),
+        metrics::record_api_call,
+    ));
 
     let health_routes = Router::new()
         .route("/", get(routes::health::index))

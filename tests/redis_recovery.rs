@@ -115,6 +115,11 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
     let user = socket("1.1");
     assert_eq!(b.try_add_socket(APP, user.clone(), 2).await, Admit::Ok);
 
+    let first = b.add_to_channel(APP, "1.1", "public-room").await;
+    assert!(
+        b.is_channel_globally_occupied(APP, "public-room", first)
+            .await
+    );
     b.add_to_channel(APP, "1.1", CHANNEL).await;
     let info = json!({"roles": [], "user_number": "001"});
     b.try_add_presence_member(APP, CHANNEL, "1.1", "alice", &info, 2)
@@ -148,13 +153,34 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
     b.remove_socket(APP, "6.6").await;
     assert_eq!(a.get_presence_members(APP, CHANNEL).await["alice"], info);
     assert_eq!(a.try_add_socket(APP, socket("2.2"), 2).await, Admit::Ok);
+    // A Redis restart must not turn an existing occupancy into another first join.
+    let first = a.add_to_channel(APP, "2.2", "public-room").await;
+    assert!(
+        !a.is_channel_globally_occupied(APP, "public-room", first)
+            .await
+    );
+    let last = a.remove_from_channel(APP, "2.2", "public-room").await;
+    assert!(
+        !a.is_channel_globally_vacated(APP, "public-room", last)
+            .await
+    );
+    let last = b.remove_from_channel(APP, "1.1", "public-room").await;
+    assert!(
+        b.is_channel_globally_vacated(APP, "public-room", last)
+            .await
+    );
     assert_eq!(
         a.try_add_socket(APP, socket("3.3"), 2).await,
         Admit::OverQuota
     );
 
-    // This owner never runs a heartbeat or a graceful disconnect.
+    // Drop a running node without a graceful disconnect. Its own background
+    // tasks must not keep the node and its presence leases alive.
     let lost = adapter(&cfg).await?;
+    lost.start_listening().await;
+    ready(&lost, true).await;
+    lost.add_socket(APP, socket("4.4")).await;
+    lost.add_to_channel(APP, "4.4", CHANNEL).await;
     lost.try_add_presence_member(APP, CHANNEL, "4.4", "bob", &json!(null), 2)
         .await
         .unwrap();
@@ -163,7 +189,15 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
         .await
         .unwrap();
     assert!(!new_alice);
+    let weak = Arc::downgrade(&lost);
     drop(lost);
+    timeout(Duration::from_secs(1), async {
+        while weak.upgrade().is_some() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener retained its adapter");
     assert!(
         a.try_add_presence_member(APP, CHANNEL, "2.2", "carol", &info, 2)
             .await
@@ -176,6 +210,12 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
     })
     .await?;
     assert_eq!(a.get_presence_members(APP, CHANNEL).await["alice"], info);
+    // Several heartbeats have run since the last subscriber left.
+    let first = a.add_to_channel(APP, "2.2", "public-room").await;
+    assert!(
+        a.is_channel_globally_occupied(APP, "public-room", first)
+            .await
+    );
     assert!(
         a.try_add_presence_member(APP, CHANNEL, "2.2", "carol", &info, 2)
             .await

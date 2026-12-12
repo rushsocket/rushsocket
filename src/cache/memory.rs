@@ -20,12 +20,16 @@ impl MemoryCache {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let store = Arc::new(DashMap::new());
-        // Spawn a cleanup task
-        let store_clone = store.clone();
+        // The cleanup timer must not keep a discarded cache alive.
+        let weak = Arc::downgrade(&store);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                store_clone.retain(|_: &String, v: &mut CacheEntry| v.expires_at > Instant::now());
+                let Some(store) = weak.upgrade() else {
+                    return;
+                };
+                let now = Instant::now();
+                store.retain(|_: &String, v: &mut CacheEntry| v.expires_at > now);
             }
         });
         Self { store }
@@ -52,5 +56,19 @@ impl CacheDriver for MemoryCache {
                 expires_at: Instant::now() + Duration::from_secs(ttl_secs),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_cache_releases_entries_while_runtime_is_alive() {
+        let cache = MemoryCache::new();
+        cache.set("k", "event", 3600).await;
+        let store = Arc::downgrade(&cache.store);
+        drop(cache);
+        assert!(store.upgrade().is_none());
     }
 }

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- WebSocket rejections, user termination, shutdown, idle timeouts and oversized messages now send matching Pusher errors and WebSocket close codes.
+- The backend event limit counts every event in a batch. Over-quota batches return HTTP 429 before delivery or cache writes. Empty batches return HTTP 400.
+- Redis heartbeats restore missing occupancy tokens for active channels after a restart. Dropped adapters stop renewing presence leases.
+- HTTP statistics include API reads, error responses and streamed body bytes.
+- Failed startup releases the metrics listener. Dropping an in-memory cache releases its entries. Programmatic server setup validates configuration before constructing the router.
+
 ## 1.2.0 - 2026-11-28
 
 **Redis upgrade:** Drain and stop all v1.1.0 or earlier nodes before starting v1.2.0. The presence key format and termination protocol have changed. Clients rebuild presence when they reconnect. Preserve Redis cache keys.

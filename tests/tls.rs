@@ -7,6 +7,36 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 #[tokio::test]
+async fn failed_tls_startup_releases_metrics_listener() -> anyhow::Result<()> {
+    let metrics_addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing.pem").display().to_string();
+    let cfg = rushsocket::config::Config {
+        port: 0,
+        metrics_port: metrics_addr.port(),
+        ssl: rushsocket::config::SslConfig {
+            enabled: true,
+            cert_path: Some(missing.clone()),
+            key_path: Some(missing),
+        },
+        ..Default::default()
+    };
+    let err = rushsocket::server::run(cfg).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    timeout(Duration::from_secs(1), async {
+        while TcpListener::bind(metrics_addr).is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("metrics listener outlived the failed server");
+    Ok(())
+}
+
+#[tokio::test]
 async fn tls_listener_serves_ready_in_a_fresh_process() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;

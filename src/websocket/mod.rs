@@ -6,11 +6,11 @@ pub mod socket_id;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tracing::{Instrument, debug, info_span};
 
@@ -72,11 +72,23 @@ pub async fn ws_handler(
 }
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
-async fn reject(mut socket: WebSocket, message: ServerMessage) {
-    let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
-        socket.send(Message::Text(message.to_json().into())).await?;
-        socket.close().await
+/// Clients use the WebSocket close code to decide whether to reconnect.
+/// Write both frames directly, even when cancellation has stopped normal sends.
+async fn close_with_error(
+    sink: &mut (impl Sink<Message> + Unpin),
+    code: u16,
+    reason: &'static str,
+) {
+    let error = ServerMessage::error(reason, Some(code));
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        sink.send(Message::Text(error.to_json().into())).await?;
+        sink.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await
     })
     .await;
 }
@@ -97,19 +109,30 @@ impl Writer<'_> {
         }
     }
 
-    async fn close(&mut self) {
-        let _ = tokio::time::timeout(Duration::from_millis(250), self.sink.close()).await;
+    async fn close(&mut self, error: Option<(u16, &'static str)>) {
+        if self.conn.is_terminated() {
+            close_with_error(&mut self.sink, 4009, "Connection terminated by server").await;
+        } else if let Some((code, reason)) = error {
+            close_with_error(&mut self.sink, code, reason).await;
+        } else {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.sink.close()).await;
+        }
     }
 }
 
 async fn handle_socket(
-    socket: WebSocket,
+    mut socket: WebSocket,
     app: Option<Arc<crate::app::App>>,
     origin: Option<String>,
     state: Arc<AppState>,
 ) {
-    // Check if server is closing
     if state.is_closing() {
+        close_with_error(
+            &mut socket,
+            error_codes::SERVER_CLOSING,
+            "Server is closing",
+        )
+        .await;
         return;
     }
 
@@ -117,23 +140,25 @@ async fn handle_socket(
     let app = match app {
         Some(app) => app,
         None => {
-            let err = ServerMessage::error("Could not find app", Some(error_codes::UNKNOWN_APP));
-            reject(socket, err).await;
+            close_with_error(&mut socket, error_codes::UNKNOWN_APP, "Could not find app").await;
             return;
         }
     };
 
     // Check if app is enabled
     if !app.enabled {
-        let err = ServerMessage::error("Application is disabled", Some(error_codes::APP_DISABLED));
-        reject(socket, err).await;
+        close_with_error(
+            &mut socket,
+            error_codes::APP_DISABLED,
+            "Application is disabled",
+        )
+        .await;
         return;
     }
 
     // Validate origin
     if !validate_origin(origin.as_deref(), &app.allowed_origins) {
-        let err = ServerMessage::error("Origin not allowed", Some(4009));
-        reject(socket, err).await;
+        close_with_error(&mut socket, 4009, "Origin not allowed").await;
         return;
     }
 
@@ -143,8 +168,7 @@ async fn handle_socket(
     if state.config.memory_threshold_percent > 0.0 {
         let usage = state.cached_memory_percent();
         if usage >= state.config.memory_threshold_percent {
-            let err = ServerMessage::error("Memory usage too high", Some(4009));
-            reject(socket, err).await;
+            close_with_error(&mut socket, 4009, "Memory usage too high").await;
             return;
         }
     }
@@ -165,7 +189,7 @@ async fn handle_socket(
 }
 
 async fn run_connection(
-    socket: WebSocket,
+    mut socket: WebSocket,
     app: Arc<crate::app::App>,
     app_id: String,
     socket_id: Arc<str>,
@@ -185,19 +209,21 @@ async fn run_connection(
     {
         crate::adapter::Admit::Ok => {}
         crate::adapter::Admit::OverQuota => {
-            let err = ServerMessage::error(
+            close_with_error(
+                &mut socket,
+                error_codes::APP_OVER_CONNECTION_QUOTA,
                 "Over connection quota",
-                Some(error_codes::APP_OVER_CONNECTION_QUOTA),
-            );
-            reject(socket, err).await;
+            )
+            .await;
             return;
         }
         crate::adapter::Admit::Unavailable => {
-            let err = ServerMessage::error(
+            close_with_error(
+                &mut socket,
+                error_codes::CONNECTION_UNAVAILABLE,
                 "Connection unavailable",
-                Some(error_codes::CONNECTION_UNAVAILABLE),
-            );
-            reject(socket, err).await;
+            )
+            .await;
             return;
         }
     }
@@ -228,7 +254,6 @@ async fn run_connection(
 
     let ping_interval_secs = state.config.server_ping_interval;
     let pong_timeout_secs = state.config.server_pong_timeout;
-    let max_message_bytes = app.max_message_size_in_kb.saturating_mul(1024);
 
     // Single select! loop: handles inbound messages, outbound sends, and activity timeout.
     // This eliminates 2 spawned tasks per connection (send_task + activity_timer).
@@ -242,47 +267,22 @@ async fn run_connection(
 
     let mut closing_rx = state.closing_rx.clone();
 
-    async fn emit_closing(sink: &mut Writer<'_>) {
-        let err = ServerMessage::error("Server is closing", Some(error_codes::SERVER_CLOSING));
-        let _ = sink.send(Message::Text(err.to_json().into())).await;
-    }
-
-    loop {
-        if state.is_closing() {
-            emit_closing(&mut sink).await;
-            break;
-        }
-        if conn.should_close() {
-            break;
-        }
-
+    let mut error = None;
+    while !state.is_closing() && !conn.should_close() {
         tokio::select! {
             _ = async {
                 let _ = closing_rx.wait_for(|c| *c).await;
-            } => {
-                emit_closing(&mut sink).await;
-                break;
-            }
+            } => break,
             _ = conn.closed() => break,
             result = stream.next() => {
                 match result {
                     Some(Ok(Message::Text(text))) => {
-                        if text.len() > max_message_bytes {
-                            let err = ServerMessage::error("Message too large", Some(4009));
-                            let _ = sink.send(Message::Text(err.to_json().into())).await;
-                            break;
-                        }
                         conn.clear_pinged();
                         activity_deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(ping_interval_secs));
                         state.metrics.on_ws_message_received(&app_id, text.len() as u64);
                         lifecycle::on_message(&state, &conn, &text).await;
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        if data.len() > max_message_bytes {
-                            let err = ServerMessage::error("Message too large", Some(4009));
-                            let _ = sink.send(Message::Text(err.to_json().into())).await;
-                            break;
-                        }
                         conn.clear_pinged();
                         activity_deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(ping_interval_secs));
                         state.metrics.on_ws_message_received(&app_id, data.len() as u64);
@@ -295,7 +295,18 @@ async fn run_connection(
                         activity_deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(ping_interval_secs));
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(_)) => break,
+                    Some(Err(err)) => {
+                        // Axum enforces both limits before yielding a Text or Binary message.
+                        if matches!(
+                            err.into_inner().downcast_ref::<tungstenite::Error>(),
+                            Some(tungstenite::Error::Capacity(
+                                tungstenite::error::CapacityError::MessageTooLong { .. }
+                            ))
+                        ) {
+                            error = Some((4009, "Message too large"));
+                        }
+                        break;
+                    }
                 }
             }
             Some(msg) = rx.recv() => {
@@ -313,11 +324,7 @@ async fn run_connection(
             _ = &mut activity_deadline => {
                 if conn.is_stale() {
                     // Sent a ping and waited pong_timeout with no response — disconnect
-                    let err = ServerMessage::error(
-                        "Pong reply not received",
-                        Some(error_codes::ACTIVITY_TIMEOUT),
-                    );
-                    let _ = sink.send(Message::Text(err.to_json().into())).await;
+                    error = Some((error_codes::ACTIVITY_TIMEOUT, "Pong reply not received"));
                     break;
                 } else {
                     // No activity for ping_interval — send a server ping
@@ -332,8 +339,10 @@ async fn run_connection(
         }
     }
 
-    // Cleanup
-    sink.close().await;
+    if state.is_closing() {
+        error = Some((error_codes::SERVER_CLOSING, "Server is closing"));
+    }
+    sink.close(error).await;
     lifecycle::on_close(&state, &conn).await;
     state.metrics.on_disconnect(&app_id);
 

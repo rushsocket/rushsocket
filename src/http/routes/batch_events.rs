@@ -41,17 +41,6 @@ pub async fn trigger_batch(
         Err(e) => return e,
     };
 
-    // Rate limit check
-    if !state
-        .rate_limiter
-        .check_backend_event(&app_id, app.max_backend_events_per_sec)
-    {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "Rate limit exceeded"})),
-        );
-    }
-
     let req: BatchRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -61,6 +50,13 @@ pub async fn trigger_batch(
             );
         }
     };
+
+    if req.batch.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Must have at least one event"})),
+        );
+    }
 
     if req.batch.len() > app.max_event_batch_size {
         return (
@@ -95,7 +91,17 @@ pub async fn trigger_batch(
         }
     }
 
-    state.metrics.on_http_call(body.len() as u64, 0);
+    // Rate limit check
+    if !state.rate_limiter.check_backend_events(
+        &app_id,
+        app.max_backend_events_per_sec,
+        req.batch.len(),
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": "Rate limit exceeded"})),
+        );
+    }
 
     // Global info param from query string
     let global_info = params.get("info").cloned();

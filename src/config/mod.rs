@@ -454,6 +454,24 @@ impl Config {
         if self.server_ping_interval == 0 || self.server_pong_timeout == 0 {
             return Err("server_ping_interval and server_pong_timeout must be positive".into());
         }
+        if self.activity_timeout > u32::MAX as u64 {
+            return Err("activity_timeout exceeds the WebSocket handshake field size".into());
+        }
+        let now = std::time::Instant::now();
+        for (name, seconds) in [
+            ("server_ping_interval", self.server_ping_interval),
+            ("server_pong_timeout", self.server_pong_timeout),
+            ("shutdown_drain_period", self.shutdown_drain_period),
+            ("shutdown_grace_period", self.shutdown_grace_period),
+            ("cache_ttl", self.cache_ttl),
+        ] {
+            if now
+                .checked_add(std::time::Duration::from_secs(seconds))
+                .is_none()
+            {
+                return Err(format!("{name} is too large to schedule"));
+            }
+        }
         if self.adapter == "redis" && self.redis.request_timeout == 0 {
             return Err("redis.request_timeout must be positive".into());
         }
@@ -523,6 +541,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_rejects_timer_overflow() {
+        let cfg = Config {
+            activity_timeout: u32::MAX as u64 + 1,
+            ..Default::default()
+        };
+        assert!(cfg.validate().unwrap_err().contains("activity_timeout"));
+        let cfg = Config {
+            cache_ttl: u64::MAX,
+            ..Default::default()
+        };
+        assert!(cfg.validate().unwrap_err().contains("cache_ttl"));
+    }
 
     #[test]
     fn validate_rejects_unknown_adapter() {

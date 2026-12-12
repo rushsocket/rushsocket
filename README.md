@@ -279,12 +279,12 @@ max_message_size_in_kb = 40
 | `webhook_batch_ms` | `1000` | Webhook batching interval in milliseconds (must be ≥ 1). Also flushes at 10 events. |
 | `enable_subscription_count_webhook` | `false` | Enable `subscription_count` webhook events |
 | `max_connections` | `-1` | Max concurrent connections (-1 = unlimited). Local adapter: this node. Redis adapter: cluster-wide HASH. |
-| `max_backend_events_per_sec` | `-1` | HTTP API event rate limit |
+| `max_backend_events_per_sec` | `-1` | Per-app event rate limit on each node. Each event in a batch counts separately. |
 | `max_client_events_per_sec` | `-1` | Client-to-server event rate limit |
 | `max_read_req_per_sec` | `-1` | HTTP GET request rate limit |
 | `max_presence_members_per_channel` | `200` | Maximum unique users in a presence channel |
 | `max_presence_member_size_in_kb` | `2` | Max size of a single presence member's channel_data JSON |
-| `max_channel_name_length` | `256` | Maximum channel name length |
+| `max_channel_name_length` | `256` | Per-app channel name limit. The protocol validator also enforces a 200-character ceiling. |
 | `max_event_channels_at_once` | `200` | Max channels per trigger request |
 | `max_event_name_length` | `256` | Maximum event name length |
 | `max_event_payload_in_kb` | `32` | Max event data payload size |
@@ -330,6 +330,8 @@ rushsocket exposes a Pusher-compatible HTTP REST API on the main port (`6001` by
 | `POST` | `/apps/{app_id}/users/{user_id}/terminate_connections` | ⛔ Disconnect a user by ID |
 
 `GET /apps/{app_id}/channels/{channel}` returns `{"occupied": true|false}` unless you request attributes: `?info=subscription_count` and, for presence channels, `?info=user_count` (same opt-in as the list endpoint).
+
+`POST /apps/{app_id}/batch_events` requires at least one event. The server checks the entire batch against the app's remaining quota before caching or publishing any event. If the quota is insufficient, the server returns HTTP 429 and the batch consumes no quota. Split batches larger than a full second's allowance into smaller requests.
 
 ### 🔑 Authentication
 
@@ -498,6 +500,8 @@ Returns rich JSON metrics including:
 
 Stats are computed every 2 seconds in a background task. Process and system metrics are read via `spawn_blocking` to avoid blocking the async runtime.
 
+`messages.http_calls` counts requests to the REST API, including errors. The HTTP byte counters measure request and response body data as the server reads and writes it. They exclude headers, health checks and WebSocket upgrades.
+
 ---
 
 ## 🔴 Horizontal Scaling with Redis
@@ -547,7 +551,9 @@ rushsocket stores the following keys in Redis (all prefixed with the configured 
 
 **📊 Node Stats Heartbeats:** Every 5 seconds, each node writes its local stats (per-app connection counts and channel socket counts) to a Redis key with a 15-second TTL. Stats queries (`get_connection_count`, `get_channels`, `get_channel_socket_count`) read fresh local data plus cached remote data via `MGET` — no cross-node broadcasting needed. If a node crashes, its stats expire in 15 seconds.
 
-**🏠 Distributed occupancy:** `channel_occupied` and `channel_vacated` webhooks are deduplicated across the cluster. The first node to see a subscriber claims a 15-second occupancy token. Each first-local join changes the token, and a vacate can clear only the token it checked. Every node with local subscribers refreshes `EXPIRE 15` from the 5s stats heartbeat. The last node to see all subscribers leave verifies with a complete peer count (timeout or missing replies do **not** fire vacated). If a vacate RPC times out, the key may expire after 15s and the next join can emit `channel_occupied` without a matching `channel_vacated`.
+**🏠 Distributed occupancy** uses a 15-second token to deduplicate `channel_occupied` and `channel_vacated` webhooks across the cluster. The first local subscriber on each node changes the token. A vacate can clear only the token it checked. Every five seconds, nodes with subscribers renew the token. If Redis loses the token, a heartbeat restores it without sending another `channel_occupied` webhook.
+
+The last node to see all subscribers leave checks the count with every peer. A timeout or missing reply suppresses `channel_vacated`. In that case the key may expire after 15 seconds and the next join can emit `channel_occupied` without a matching `channel_vacated`.
 
 ### ⚙️ Redis Adapter Behavior
 

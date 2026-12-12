@@ -22,7 +22,8 @@ pub struct WsConnection {
     pub user: Mutex<Option<UserInfo>>,
     /// Whether a server ping has been sent and we're waiting for pong
     pinged: AtomicBool,
-    /// Set when the outbound channel is full (slow consumer); connection will be closed.
+    /// An explicit user termination needs a final protocol error before closing.
+    terminated: AtomicBool,
     force_close: CancellationToken,
 }
 
@@ -42,6 +43,7 @@ impl WsConnection {
             presence: Mutex::new(HashMap::new()),
             user: Mutex::new(None),
             pinged: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
             force_close: CancellationToken::new(),
         }
     }
@@ -64,7 +66,16 @@ impl WsConnection {
         self.force_close.is_cancelled()
     }
 
-    /// Mark this connection for forced closure (used by terminate API).
+    pub(crate) fn terminate(&self) {
+        self.terminated.store(true, Ordering::Release);
+        self.force_close();
+    }
+
+    pub(super) fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    /// Interrupt a pending write and wake the connection loop.
     pub fn force_close(&self) {
         self.force_close.cancel();
     }

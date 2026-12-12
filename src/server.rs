@@ -21,6 +21,8 @@ use crate::websocket;
 /// Build the application router and shared state from config.
 /// Extracted so integration tests can reuse this without the bind/serve logic.
 pub async fn build_app(config: Config) -> anyhow::Result<(Router, Arc<AppState>)> {
+    config.validate().map_err(anyhow::Error::msg)?;
+
     // Both ring and aws-lc-rs are linked. Select a default before building
     // webhook clients or the TLS listener, preserving any caller-installed provider.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -92,6 +94,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let listener = listener.into_std()?;
     let (app, state) = build_app(config.clone()).await?;
 
+    // Stop listeners, samplers, and the signal handler on every return path,
+    // including TLS setup or adapter readiness failures.
+    let mut tasks = tokio::task::JoinSet::new();
+
     // Metrics server (separate port, always plain HTTP)
     let metrics_state = state.clone();
     let metrics_enabled = config.metrics_enabled;
@@ -107,7 +113,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     if metrics_enabled {
         // Spawn background task to compute stats every 2 seconds
         let stats_state = state.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 interval.tick().await;
@@ -128,7 +134,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         let metrics_listener = TcpListener::bind(metrics_addr).await?;
         info!("Stats server listening on {}", metrics_addr);
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             axum::serve(metrics_listener, metrics_router)
                 .await
                 .unwrap_or_else(|e| warn!("Metrics server error: {}", e));
@@ -139,7 +145,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // memory sampler so the admission check has fresh data.
     if !metrics_enabled && config.memory_threshold_percent > 0.0 {
         let mem_state = state.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 interval.tick().await;
@@ -164,13 +170,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let drain_period = config.shutdown_drain_period;
     let grace_period = config.shutdown_grace_period;
 
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         wait_for_signal().await;
         info!("Shutdown signal received, starting graceful shutdown...");
 
         shutdown_state.set_closing();
         notify_stopping();
-        // Watch wake runs emit_closing (4200) on each connection; yield so the sink can flush
+        // Give each connection time to send its shutdown error and close code (4200)
         // before force_close is used as backup.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         for conn in shutdown_state.adapter.local_sockets().await {
@@ -613,6 +619,15 @@ fn read_system_info() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::ready_wait_cap_ms;
+
+    #[tokio::test]
+    async fn build_app_validates_before_constructing_the_router() {
+        let config = super::Config {
+            max_concurrent_http_requests: usize::MAX,
+            ..Default::default()
+        };
+        assert!(super::build_app(config).await.is_err());
+    }
 
     #[test]
     fn ready_wait_cap_is_at_least_twice_request_timeout() {

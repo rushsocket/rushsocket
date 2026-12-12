@@ -65,6 +65,18 @@ async fn recv_json(ws: &mut Ws) -> Value {
     }
 }
 
+async fn assert_close_code(ws: &mut Ws, expected: u16) {
+    let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("close timeout")
+        .expect("missing close frame")
+        .expect("ws error");
+    let Message::Close(Some(close)) = frame else {
+        panic!("expected close code {expected}, got {frame:?}");
+    };
+    assert_eq!(u16::from(close.code), expected);
+}
+
 fn socket_id_from_established(msg: &Value) -> String {
     let data = msg["data"].as_str().expect("double-encoded data");
     let inner: Value = serde_json::from_str(data).unwrap();
@@ -162,6 +174,7 @@ async fn connection_quota_uses_4004() {
     assert_eq!(msg["event"], "pusher:error");
     let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
     assert_eq!(data["code"], 4004);
+    assert_close_code(&mut ws2, 4004).await;
 }
 
 #[tokio::test]
@@ -261,6 +274,38 @@ async fn closing_emits_4200() {
     assert_eq!(msg["event"], "pusher:error");
     let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
     assert_eq!(data["code"], 4200);
+    assert_close_code(&mut ws, 4200).await;
+}
+
+#[tokio::test]
+async fn oversized_frame_reports_the_limit_before_closing() {
+    let mut cfg = Config::default();
+    cfg.apps[0].max_message_size_in_kb = 1;
+    let srv = spawn_server(cfg).await;
+    let (_, mut ws) = connect_ws(&srv.ws).await;
+    ws.send(Message::Text("x".repeat(1025).into()))
+        .await
+        .unwrap();
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["event"], "pusher:error");
+    let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data["message"], "Message too large");
+    assert_eq!(data["code"], 4009);
+    assert_close_code(&mut ws, 4009).await;
+}
+
+#[tokio::test]
+async fn unanswered_ping_closes_with_4201() {
+    let srv = spawn_server(Config {
+        server_ping_interval: 1,
+        server_pong_timeout: 1,
+        ..Config::default()
+    })
+    .await;
+    let (_, mut ws) = connect_ws(&srv.ws).await;
+    assert_eq!(recv_json(&mut ws).await["event"], "pusher:ping");
+    assert_eq!(recv_json(&mut ws).await["event"], "pusher:error");
+    assert_close_code(&mut ws, 4201).await;
 }
 
 #[tokio::test]
@@ -340,19 +385,34 @@ async fn rest_batch_event_name_too_long_is_400() {
     let srv = spawn_server(Config::default()).await;
     let long_name = "e".repeat(300);
     let body = format!(r#"{{"batch":[{{"name":"{long_name}","channel":"c","data":"{{}}"}}]}}"#);
-    let path = format!("/apps/{APP_ID}/batch_events");
-    let md5 = rushsocket::http::auth::body_md5(body.as_bytes());
-    let qs = sign_query("POST", &path, &[("body_md5", md5)]);
-    let status = reqwest::Client::new()
-        .post(format!("{}{path}?{qs}", srv.http))
-        .header("content-type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16();
-    assert_eq!(status, 400);
+    assert_eq!(post_status(&srv.http, "batch_events", &body).await, 400);
+}
+
+#[tokio::test]
+async fn batch_quota_is_per_event_and_rejection_is_atomic() {
+    let mut cfg = Config::default();
+    cfg.apps[0].max_backend_events_per_sec = 1;
+    let srv = spawn_server(cfg).await;
+    let event = r#"{"name":"e","channel":"cache-room","data":"ok"}"#;
+    let batch = format!(r#"{{"batch":[{event},{event}]}}"#);
+    assert_eq!(post_status(&srv.http, "batch_events", &batch).await, 429);
+    assert!(
+        srv.state
+            .cache
+            .get(&format!("cache:{APP_ID}:cache-room"))
+            .await
+            .is_none()
+    );
+    assert_eq!(trigger_status(&srv.http, event).await, 200);
+}
+
+#[tokio::test]
+async fn rest_empty_batch_is_400() {
+    let srv = spawn_server(Config::default()).await;
+    assert_eq!(
+        post_status(&srv.http, "batch_events", r#"{"batch":[]}"#).await,
+        400
+    );
 }
 
 #[tokio::test]
@@ -397,6 +457,27 @@ fn signin_frame(socket_id: &str, user_id: &str) -> String {
         "data": { "auth": format!("{KEY}:{sig}"), "user_data": user_data }
     })
     .to_string()
+}
+
+#[tokio::test]
+async fn terminate_sends_error_and_close_to_signed_in_socket() {
+    let srv = spawn_server(Config::default()).await;
+    let (est, mut ws) = connect_ws(&srv.ws).await;
+    ws.send(Message::Text(
+        signin_frame(&socket_id_from_established(&est), "alice").into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recv_json(&mut ws).await["event"], "pusher:signin_success");
+    assert_eq!(
+        post_status(&srv.http, "users/alice/terminate_connections", "{}").await,
+        200
+    );
+    let msg = recv_json(&mut ws).await;
+    assert_eq!(msg["event"], "pusher:error");
+    let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data["code"], 4009);
+    assert_close_code(&mut ws, 4009).await;
 }
 
 #[tokio::test]
@@ -446,7 +527,11 @@ async fn trigger(base: &str, body: &str) {
 }
 
 async fn trigger_status(base: &str, body: &str) -> u16 {
-    let path = format!("/apps/{APP_ID}/events");
+    post_status(base, "events", body).await
+}
+
+async fn post_status(base: &str, route: &str, body: &str) -> u16 {
+    let path = format!("/apps/{APP_ID}/{route}");
     let md5 = rushsocket::http::auth::body_md5(body.as_bytes());
     let qs = sign_query("POST", &path, &[("body_md5", md5)]);
     reqwest::Client::new()
@@ -507,4 +592,53 @@ async fn api_routes_share_capacity_while_health_remains_available() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn api_metrics_count_reads_errors_and_chunked_posts_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let srv = spawn_server(Config::default()).await;
+    let client = reqwest::Client::new();
+    let path = format!("/apps/{APP_ID}/channels");
+    let qs = sign_query("GET", &path, &[]);
+    let read = client
+        .get(format!("{}{path}?{qs}", srv.http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200);
+    let mut bytes_out = read.bytes().await.unwrap().len();
+
+    let denied = client
+        .get(format!("{}{path}", srv.http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    bytes_out += denied.bytes().await.unwrap().len();
+
+    let path = format!("/apps/{APP_ID}/events");
+    let body = r#"{"name":"ping","channel":"room","data":"one"}"#;
+    let md5 = rushsocket::http::auth::body_md5(body.as_bytes());
+    let qs = sign_query("POST", &path, &[("body_md5", md5)]);
+    let stream = futures_util::stream::iter(body.as_bytes().chunks(9).map(Ok::<_, std::io::Error>));
+    let post = client
+        .post(format!("{}{path}?{qs}", srv.http))
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), 200);
+    bytes_out += post.bytes().await.unwrap().len();
+    let health = client
+        .get(format!("{}/ready", srv.http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+
+    let metrics = &srv.state.metrics;
+    assert_eq!(metrics.http_calls.load(Relaxed), 3);
+    assert_eq!(metrics.http_bytes_received.load(Relaxed), body.len() as u64);
+    assert_eq!(metrics.http_bytes_sent.load(Relaxed), bytes_out as u64);
 }

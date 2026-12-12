@@ -26,7 +26,8 @@ jobs:
       - run: cargo install --locked cargo-audit && cargo audit
 
   build:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Pushes to main and version tags both produce downloadable artifacts.
+    if: github.event_name == 'push'
     needs: test
     strategy:
       matrix:
@@ -75,6 +76,7 @@ jobs:
             ${{ matrix.name }}.tar.gz.sha256
 
   release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     needs: build

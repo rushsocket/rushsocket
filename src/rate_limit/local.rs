@@ -55,10 +55,18 @@ impl LocalRateLimiter {
 
     /// Check if a backend event is allowed for an app. Returns true if allowed.
     pub fn check_backend_event(&self, app_id: &str, max_per_sec: i64) -> bool {
-        match Self::get_or_create(&self.backend_limiters, app_id, max_per_sec) {
-            Some(limiter) => limiter.check().is_ok(),
-            None => true,
-        }
+        self.check_backend_events(app_id, max_per_sec, 1)
+    }
+
+    /// Reserve the whole batch atomically. A rejected batch consumes no tokens.
+    pub fn check_backend_events(&self, app_id: &str, max_per_sec: i64, count: usize) -> bool {
+        let Some(limiter) = Self::get_or_create(&self.backend_limiters, app_id, max_per_sec) else {
+            return true;
+        };
+        let Some(n) = u32::try_from(count).ok().and_then(NonZeroU32::new) else {
+            return count == 0;
+        };
+        matches!(limiter.check_n(n), Ok(Ok(())))
     }
 
     /// Check if a client event is allowed for a socket. Returns true if allowed.
@@ -106,13 +114,10 @@ mod tests {
     #[test]
     fn test_rate_limit_enforced() {
         let rl = LocalRateLimiter::new();
-        // Allow 1 per second
-        let allowed = rl.check_backend_event("app1", 1);
-        assert!(allowed);
-        // Second call within the same instant should be rejected
-        let allowed2 = rl.check_backend_event("app1", 1);
-        // May or may not be rejected depending on timing, but we've exercised the path
-        let _ = allowed2;
+        assert!(rl.check_backend_event("app1", 3));
+        assert!(!rl.check_backend_events("app1", 3, 3));
+        assert!(rl.check_backend_events("app1", 3, 2));
+        assert!(!rl.check_backend_event("app1", 3));
     }
 
     #[test]

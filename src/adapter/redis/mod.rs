@@ -3,9 +3,9 @@ mod presence;
 pub mod pubsub;
 pub mod request_response;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -38,7 +38,10 @@ pub struct RedisAdapter {
     prefix: String,
     cmd_conn: redis::aio::ConnectionManager,
     commands_ready: AtomicBool,
+    tasks: OnceLock<tokio::task::JoinSet<()>>,
     heartbeat_lock: tokio::sync::Mutex<()>,
+    /// Only channels whose first-local claim has run can be restored.
+    occupancy_claims: tokio::sync::Mutex<HashSet<String>>,
     presence_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Serialize same-node quota admits/removes per app (snapshot → Lua → local).
     quota_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -61,7 +64,9 @@ impl RedisAdapter {
             prefix: config.prefix.clone(),
             cmd_conn,
             commands_ready: AtomicBool::new(false),
+            tasks: OnceLock::new(),
             heartbeat_lock: tokio::sync::Mutex::new(()),
+            occupancy_claims: tokio::sync::Mutex::default(),
             presence_locks: DashMap::new(),
             quota_locks: DashMap::new(),
         })
@@ -183,52 +188,86 @@ impl RedisAdapter {
         for app in self.local.get_app_ids() {
             let channels = self.local.get_channels(&app).await;
             self.refresh_presence(&app, &channels).await?;
-            let mut pipe = redis::pipe();
-            for ch in channels {
-                pipe.cmd("EXPIRE")
-                    .arg(self.occupancy_key(&app, &ch))
-                    .arg(OCCUPANCY_TTL_SECS)
-                    .ignore();
-            }
-            if !pipe.is_empty() {
-                pipe.query_async::<()>(&mut conn).await?;
-            }
             let lock = self.quota_lock(&app);
             let _guard = lock.lock().await;
             let count = self.local.get_connection_count(&app).await as i64;
             self.quota_eval(&app, Some(count), -1).await?;
         }
+        self.refresh_occupancy().await
+    }
+
+    async fn refresh_occupancy(&self) -> Result<(), redis::RedisError> {
+        let keys: Vec<_> = self.occupancy_claims.lock().await.iter().cloned().collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.cmd_conn.clone();
+        let mut pipe = redis::pipe();
+        for key in &keys {
+            pipe.cmd("EXPIRE").arg(key).arg(OCCUPANCY_TTL_SECS);
+        }
+        let renewed: Vec<bool> = pipe.query_async(&mut conn).await?;
+        if renewed.iter().all(|ok| *ok) {
+            return Ok(());
+        }
+
+        // Redis may have lost the keys. Serialize only the repair with local
+        // last leaves. NX preserves any newer token already claimed by a peer.
+        let claims = self.occupancy_claims.lock().await;
+        let mut repair = redis::pipe();
+        for (key, ok) in keys.iter().zip(renewed) {
+            if !ok && claims.contains(key) {
+                repair
+                    .cmd("SET")
+                    .arg(key)
+                    .arg(uuid::Uuid::new_v4().to_string())
+                    .arg("EX")
+                    .arg(OCCUPANCY_TTL_SECS)
+                    .arg("NX")
+                    .ignore();
+            }
+        }
+        if !repair.is_empty() {
+            repair.query_async::<()>(&mut conn).await?;
+        }
         Ok(())
     }
 
-    async fn stats_heartbeat_loop(self: Arc<Self>) {
+    async fn stop_refreshing(&self, app: &str, channel: &str) {
+        let mut claims = self.occupancy_claims.lock().await;
+        if self.local.get_channel_socket_count(app, channel).await == 0 {
+            claims.remove(&self.occupancy_key(app, channel));
+        }
+    }
+
+    async fn stats_heartbeat_loop(adapter: Weak<Self>) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if let Err(e) = self.refresh_heartbeat().await {
+            let Some(adapter) = adapter.upgrade() else {
+                return;
+            };
+            if let Err(e) = adapter.refresh_heartbeat().await {
                 warn!("Redis state heartbeat failed: {e}");
             }
         }
     }
 
-    /// Start the subscription listener loop. Must be called after construction.
+    /// Start the listener once. Dropping the adapter aborts its background tasks.
     pub async fn start_listening(self: &Arc<Self>) {
-        let heartbeat = self.pubsub.clone();
-        tokio::spawn(async move {
-            heartbeat.heartbeat_loop().await;
-        });
+        self.tasks.get_or_init(|| {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(self.pubsub.clone().heartbeat_loop());
+            tasks.spawn(Self::stats_heartbeat_loop(Arc::downgrade(self)));
 
-        let adapter = self.clone();
-        let pubsub = self.pubsub.clone();
-        tokio::spawn(async move {
-            loop {
-                pubsub.clone().listen(adapter.clone()).await;
-                warn!("Redis pub/sub listen exited; restarting");
-            }
-        });
-
-        let adapter2 = self.clone();
-        tokio::spawn(async move {
-            adapter2.stats_heartbeat_loop().await;
+            let adapter = Arc::downgrade(self);
+            let pubsub = self.pubsub.clone();
+            tasks.spawn(async move {
+                loop {
+                    pubsub.clone().listen_weak(adapter.clone()).await;
+                    warn!("Redis pub/sub listen exited; restarting");
+                }
+            });
+            tasks
         });
     }
 
@@ -319,6 +358,9 @@ impl Adapter for RedisAdapter {
         let lock = self.quota_lock(app_id);
         let _g = lock.lock().await;
         let vacated = self.local.remove_socket(app_id, socket_id).await;
+        for channel in &vacated {
+            self.stop_refreshing(app_id, channel).await;
+        }
         let count = self.local.get_connection_count(app_id).await as i64;
         if let Err(e) = self.quota_eval(app_id, Some(count), -1).await {
             warn!("Redis quota HSET on remove failed: {e}");
@@ -331,9 +373,14 @@ impl Adapter for RedisAdapter {
     }
 
     async fn remove_from_channel(&self, app_id: &str, socket_id: &str, channel: &str) -> bool {
-        self.local
+        let vacated = self
+            .local
             .remove_from_channel(app_id, socket_id, channel)
-            .await
+            .await;
+        if vacated {
+            self.stop_refreshing(app_id, channel).await;
+        }
+        vacated
     }
 
     async fn send_to_channel(
@@ -580,12 +627,22 @@ impl Adapter for RedisAdapter {
         let mut conn = self.cmd_conn.clone();
         // Every first-local join changes the token so an older vacate check
         // cannot delete a newer occupancy claim, including on the same node.
-        match redis::cmd("EVAL")
+        let claim = redis::cmd("EVAL")
             .arg("local old = redis.call('EXISTS', KEYS[1]); redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]); return 1-old")
             .arg(1).arg(&key).arg(uuid::Uuid::new_v4().to_string()).arg(OCCUPANCY_TTL_SECS)
-            .query_async(&mut conn).await {
+            .query_async(&mut conn).await;
+        {
+            let mut claims = self.occupancy_claims.lock().await;
+            if self.local.get_channel_socket_count(app_id, channel).await > 0 {
+                claims.insert(key);
+            }
+        }
+        match claim {
             Ok(first) => first,
-            Err(e) => { warn!("Redis occupancy claim failed: {e}"); false }
+            Err(e) => {
+                warn!("Redis occupancy claim failed: {e}");
+                false
+            }
         }
     }
 

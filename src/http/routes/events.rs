@@ -39,17 +39,6 @@ pub async fn trigger(
         Err(e) => return e,
     };
 
-    // Rate limit check
-    if !state
-        .rate_limiter
-        .check_backend_event(&app_id, app.max_backend_events_per_sec)
-    {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "Rate limit exceeded"})),
-        );
-    }
-
     // Parse body
     let req: TriggerRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -118,7 +107,16 @@ pub async fn trigger(
         );
     }
 
-    state.metrics.on_http_call(body.len() as u64, 0);
+    // Rate limit check
+    if !state
+        .rate_limiter
+        .check_backend_event(&app_id, app.max_backend_events_per_sec)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": "Rate limit exceeded"})),
+        );
+    }
 
     // Parse info parameter (from body or query string)
     let info_str = req.info.or_else(|| params.get("info").cloned());

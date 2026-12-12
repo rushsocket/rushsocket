@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -254,13 +254,20 @@ impl RedisPubSub {
     /// Subscribe and listen for messages. Returns when worker senders are Closed.
     /// Subscribe-socket death reconnects inside this call with the same senders.
     pub async fn listen(self: Arc<Self>, adapter: Arc<super::RedisAdapter>) {
+        self.listen_weak(Arc::downgrade(&adapter)).await;
+    }
+
+    pub(super) async fn listen_weak(self: Arc<Self>, adapter: Weak<super::RedisAdapter>) {
         let (fanout_tx, mut fanout_rx) = mpsc::channel::<BroadcastWork>(1024);
         let (resp_tx, mut resp_rx) = mpsc::channel::<ResponseWork>(1024);
 
         let adapter_fan = adapter.clone();
         tokio::spawn(async move {
             while let Some(work) = fanout_rx.recv().await {
-                adapter_fan
+                let Some(adapter) = adapter_fan.upgrade() else {
+                    return;
+                };
+                adapter
                     .handle_broadcast(&work.sender_node, &work.payload)
                     .await;
             }
@@ -292,7 +299,9 @@ impl RedisPubSub {
                     &resp_tx,
                 )
                 .await;
-            if self.subscribed.swap(false, Ordering::AcqRel) {
+            if self.subscribed.swap(false, Ordering::AcqRel)
+                && let Some(adapter) = adapter.upgrade()
+            {
                 adapter.local.close_signed_in_sockets();
             }
             match result {
@@ -328,7 +337,7 @@ impl RedisPubSub {
 
     async fn subscribe_loop(
         self: &Arc<Self>,
-        adapter: &Arc<super::RedisAdapter>,
+        adapter: &Weak<super::RedisAdapter>,
         broadcast_ch: &str,
         request_ch: &str,
         response_ch: &str,
@@ -365,7 +374,11 @@ impl RedisPubSub {
             if !batch.complete {
                 return Err("peer discovery incomplete".into());
             }
-            adapter.refresh_heartbeat().await?;
+            adapter
+                .upgrade()
+                .ok_or("adapter dropped")?
+                .refresh_heartbeat()
+                .await?;
             self.subscribed.store(true, Ordering::Release);
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         };
@@ -435,6 +448,9 @@ impl RedisPubSub {
                             }
                         }
                         PubSubPayload::Request(request) => {
+                            let Some(adapter) = adapter.upgrade() else {
+                                return Ok(());
+                            };
                             let response_payload = adapter.handle_request(&request).await;
                             let response = Response {
                                 request_id: request.request_id,
