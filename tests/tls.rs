@@ -7,6 +7,25 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 #[tokio::test]
+async fn occupied_private_port_fails_startup_without_falling_back() -> anyhow::Result<()> {
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let cfg = rushsocket::config::Config {
+        port: 0,
+        api_listen: Some(occupied.local_addr()?),
+        metrics_enabled: false,
+        ..Default::default()
+    };
+    let err = timeout(Duration::from_secs(5), rushsocket::server::run(cfg))
+        .await?
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::AddrInUse)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_tls_startup_releases_metrics_listener() -> anyhow::Result<()> {
     let metrics_addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let dir = tempfile::tempdir()?;
@@ -38,9 +57,26 @@ async fn failed_tls_startup_releases_metrics_listener() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn tls_listener_serves_ready_in_a_fresh_process() -> anyhow::Result<()> {
+    check_tls_listeners(false).await
+}
+
+#[tokio::test]
+async fn both_split_listeners_use_tls_and_only_private_serves_http_api() -> anyhow::Result<()> {
+    check_tls_listeners(true).await
+}
+
+async fn check_tls_listeners(split: bool) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
+    let api = split
+        .then(|| TcpListener::bind("127.0.0.1:0"))
+        .transpose()?;
     let mut config = tempfile::Builder::new().suffix(".toml").tempfile()?;
+    let mut http_addr = addr;
+    if let Some(api) = &api {
+        http_addr = api.local_addr()?;
+        writeln!(config, r#"api_listen = "{http_addr}""#)?;
+    }
     writeln!(
         config,
         r#"
@@ -87,6 +123,7 @@ secret = "test-secret"
     };
 
     drop(listener);
+    drop(api);
     let mut server = command.spawn()?;
     #[cfg(target_os = "linux")]
     {
@@ -110,13 +147,25 @@ secret = "test-secret"
     .await??;
 
     let cert = reqwest::Certificate::from_pem(include_bytes!("fixtures/tls/localhost.pem"))?;
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .use_rustls_tls()
         .add_root_certificate(cert)
         .no_proxy()
         .timeout(Duration::from_secs(5))
-        .build()?
-        .get(format!("https://{addr}/ready"))
+        .build()?;
+    if split {
+        for path in ["/ready", "/apps/tls-test/channels"] {
+            let res = client.get(format!("https://{addr}{path}")).send().await?;
+            assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        let res = client
+            .get(format!("https://{http_addr}/apps/tls-test/channels"))
+            .send()
+            .await?;
+        assert_eq!(res.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let response = client
+        .get(format!("https://{http_addr}/ready"))
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);

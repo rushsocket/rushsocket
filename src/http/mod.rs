@@ -1,12 +1,13 @@
 pub mod auth;
 mod metrics;
 pub mod routes;
+mod throttle;
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderName, StatusCode};
+use axum::http::{HeaderName, Method, StatusCode, header};
 use axum::routing::{get, post};
 use tower::ServiceBuilder;
 use tower_http::cors::CorsLayer;
@@ -73,17 +74,38 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         api_routes
     };
 
-    let api_routes = api_routes.route_layer(axum::middleware::from_fn_with_state(
+    let guard = throttle::AuthGuard::new(
         state.metrics.clone(),
-        metrics::record_api_call,
-    ));
+        config.max_http_auth_failures_per_minute,
+    );
+    let mut api_routes = api_routes
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(guard),
+            throttle::enforce,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::record_api_call,
+        ));
+    if !config.api_cors_origins.is_empty() {
+        let origins = config
+            .api_cors_origins
+            .iter()
+            .filter_map(|origin| origin.parse().ok())
+            .collect::<Vec<axum::http::HeaderValue>>();
+        let cors = CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([Method::GET, Method::HEAD, Method::POST])
+            .allow_headers([header::CONTENT_TYPE]);
+        api_routes = api_routes.layer(cors);
+    }
 
     let health_routes = Router::new()
         .route("/", get(routes::health::index))
         .route("/ready", get(routes::health::ready))
         .route("/accept-traffic", get(routes::health::accept_traffic));
 
-    // Request IDs on all main-listener routes (health + API), metrics listener excluded.
+    // Request IDs apply to health and API responses.
     Router::new()
         .merge(health_routes)
         .merge(api_routes)
@@ -93,8 +115,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                     x_request_id.clone(),
                     MakeRequestUuid,
                 ))
-                .layer(PropagateRequestIdLayer::new(x_request_id))
-                .layer(CorsLayer::permissive()),
+                .layer(PropagateRequestIdLayer::new(x_request_id)),
         )
         .with_state(state)
 }

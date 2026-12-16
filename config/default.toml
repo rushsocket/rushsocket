@@ -7,6 +7,12 @@
 # metrics_host = "127.0.0.1"
 # port = 6001
 
+# Optional private REST API and health listener. The main port then serves
+# only WebSockets. Both ports use the [ssl] settings below.
+# api_listen = "127.0.0.1:6002"
+# api_cors_origins = []                  # No REST CORS unless explicitly enabled
+# max_http_auth_failures_per_minute = 30 # Per TCP peer, zero disables throttling
+
 # HTTP body size ceilings (KB). Applied at the transport layer before handlers run.
 # max_http_event_body_kb = 64
 # max_http_batch_body_kb = 1280
@@ -25,6 +31,7 @@ enabled = false
 cert_path = "certs/cert.pem"
 key_path = "certs/key.pem"
 
+# Local development only. Replace these credentials before deployment.
 [[apps]]
 id = "rushsocket-id"
 key = "rushsocket-key"

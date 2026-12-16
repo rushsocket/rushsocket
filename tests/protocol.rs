@@ -744,3 +744,207 @@ async fn api_metrics_count_reads_errors_and_chunked_posts_once() {
     assert_eq!(metrics.http_bytes_received.load(Relaxed), body.len() as u64);
     assert_eq!(metrics.http_bytes_sent.load(Relaxed), bytes_out as u64);
 }
+
+#[tokio::test]
+async fn rest_auth_errors_hide_app_state_and_validation_details() {
+    let mut config = Config::default();
+    let mut disabled = config.apps[0].clone();
+    disabled.id = "disabled".into();
+    disabled.key = "disabled-key".into();
+    disabled.enabled = false;
+    config.apps.push(disabled);
+    let srv = spawn_server(config).await;
+    let client = reqwest::Client::new();
+    for id in [APP_ID, "disabled", "unknown"] {
+        let path = format!("/apps/{id}/channels");
+        let mut invalid = sign_query("GET", &path, &[]);
+        invalid.push('0');
+        for query in ["", "auth_signature=missing", &invalid] {
+            let response = client
+                .get(format!("{}{path}?{query}", srv.http))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error":"Authentication failed"})
+            );
+        }
+    }
+    let path = format!("/apps/{APP_ID}/events");
+    let qs = sign_query("POST", &path, &[]);
+    let response = client
+        .post(format!("{}{path}?{qs}", srv.http))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"Authentication failed"})
+    );
+}
+
+#[tokio::test]
+async fn failed_auth_throttle_uses_the_peer_across_routes_and_keeps_health_available() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use std::net::SocketAddr;
+    use std::sync::atomic::Ordering::Relaxed;
+    use tower::ServiceExt;
+
+    let (app, state) = build_app(Config {
+        max_http_auth_failures_per_minute: 2,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let request = |ip: u8, port: u16, method: &str, path: &str| {
+        let peer = SocketAddr::from(([192, 0, 2, ip], port));
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(ConnectInfo(peer))
+            .header("x-forwarded-for", format!("192.0.2.{port}"))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let path = format!("/apps/{APP_ID}/channels");
+    let signed = format!("{path}?{}", sign_query("GET", &path, &[]));
+    assert_eq!(request(1, 1, "GET", &path).await.unwrap().status(), 401);
+    assert_eq!(request(1, 2, "GET", &signed).await.unwrap().status(), 200);
+    assert_eq!(
+        request(1, 3, "POST", "/apps/missing/events")
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let blocked = request(1, 4, "GET", &path).await.unwrap();
+    assert_eq!(blocked.status(), 429);
+    assert!(blocked.headers().contains_key("retry-after"));
+    assert_eq!(request(1, 5, "GET", "/ready").await.unwrap().status(), 200);
+    assert_eq!(request(2, 6, "GET", &signed).await.unwrap().status(), 200);
+    assert_eq!(state.metrics.http_auth_failures.load(Relaxed), 2);
+    assert_eq!(state.metrics.http_auth_throttled.load(Relaxed), 1);
+    assert_eq!(state.metrics.http_calls.load(Relaxed), 5);
+}
+
+#[tokio::test]
+async fn cors_defaults_closed_and_only_allows_exact_configured_origins() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let origin = "https://console.example.org";
+    let (default, _) = build_app(Config::default()).await.unwrap();
+    let (allowed, _) = build_app(Config {
+        api_cors_origins: vec![origin.into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for method in ["GET", "OPTIONS"] {
+        for (router, site, expect) in [
+            (&default, origin, None),
+            (&allowed, origin, Some(origin)),
+            (&allowed, "https://console.example.org.example.net", None),
+            (&allowed, "null", None),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/apps/{APP_ID}/channels"))
+                .header("origin", site)
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            if method == "GET" {
+                assert_eq!(response.status(), 401);
+            }
+            assert_eq!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .map(|v| v.to_str().unwrap()),
+                expect
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_api_serves_signed_requests_and_shares_websocket_state() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let public = listener.local_addr()?;
+    let private = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    drop(listener);
+    let config = Config {
+        port: public.port(),
+        api_listen: Some(private),
+        metrics_enabled: false,
+        ..Default::default()
+    };
+    let server = tokio::spawn(rushsocket::server::run(config));
+    timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(private).await.is_err() {
+            assert!(!server.is_finished());
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let http = format!("http://{private}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    for path in [
+        "/",
+        "/ready",
+        "/accept-traffic",
+        "/apps/rushsocket-id/channels",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("http://{public}{path}"))
+                .send()
+                .await?
+                .status(),
+            404
+        );
+    }
+    assert_eq!(
+        client.get(format!("{http}/ready")).send().await?.status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{http}/app/{KEY}"))
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    let (_, mut ws) = connect_ws(&format!("ws://{public}/app/{KEY}")).await;
+    ws.send(Message::text(
+        r#"{"event":"pusher:subscribe","data":{"channel":"example"}}"#,
+    ))
+    .await?;
+    assert_eq!(
+        recv_json(&mut ws).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
+    let body = r#"{"name":"test","channel":"example","data":"message"}"#;
+    assert_eq!(trigger_status(&format!("http://{public}"), body).await, 404);
+    trigger(&http, body).await;
+    assert_eq!(recv_json(&mut ws).await["data"], "message");
+    server.abort();
+    let _ = server.await;
+    Ok(())
+}

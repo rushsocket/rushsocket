@@ -75,7 +75,7 @@ install -m 755 "${TMPDIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
 mkdir -p "$CONFIG_DIR"
 if [ ! -f "${CONFIG_DIR}/config.toml" ]; then
     echo "Installing default config to ${CONFIG_DIR}/config.toml..."
-    GEN_SECRET="$(openssl rand -hex 16)"
+    GEN_SECRET="$(openssl rand -hex 32)"
     GEN_KEY="$(openssl rand -hex 8)"
     cat > "${TMPDIR}/config.toml" << TOML
 # rushsocket configuration (Linux). macOS: cargo run; Windows is not supported.
@@ -84,6 +84,9 @@ if [ ! -f "${CONFIG_DIR}/config.toml" ]; then
 host = "127.0.0.1"
 port = 6001
 metrics_host = "127.0.0.1"
+# Uncomment to move the REST API and health checks off the WebSocket listener.
+# Update your backend and readiness probes to use this address.
+# api_listen = "127.0.0.1:6002"
 
 [ssl]
 enabled = false

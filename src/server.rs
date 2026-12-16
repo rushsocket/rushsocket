@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::get;
+use axum_server::Handle;
+use axum_server::tls_rustls::RustlsConfig;
+use futures_util::future::BoxFuture;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{info, warn};
@@ -18,8 +21,9 @@ use crate::http;
 use crate::state::AppState;
 use crate::websocket;
 
-/// Build the application router and shared state from config.
-/// Extracted so integration tests can reuse this without the bind/serve logic.
+/// Build the main router and shared state. In split mode the caller must also
+/// serve `http::create_router(state)` on the private listener, as `run` does.
+/// Use `into_make_service_with_connect_info::<SocketAddr>()` for per-IP limits.
 pub async fn build_app(config: Config) -> anyhow::Result<(Router, Arc<AppState>)> {
     config.validate().map_err(anyhow::Error::msg)?;
 
@@ -65,16 +69,36 @@ pub async fn build_app(config: Config) -> anyhow::Result<(Router, Arc<AppState>)
         }
     };
 
-    // Build the main router: WS + HTTP API
+    // In split mode the public listener has no REST or health routes.
     let ws_route = Router::new()
         .route("/app/{key}", get(websocket::ws_handler))
         .with_state(state.clone());
 
-    let http_router = http::create_router(state.clone());
-
-    let app = ws_route.merge(http_router);
+    let app = if state.config.api_listen.is_some() {
+        ws_route
+    } else {
+        ws_route.merge(http::create_router(state.clone()))
+    };
 
     Ok((app, state))
+}
+
+// Construct every server before reporting readiness. Both listeners use the
+// same transport policy and separate handles for bounded graceful shutdown.
+fn prepare_server(
+    listener: std::net::TcpListener,
+    tls: Option<RustlsConfig>,
+    router: Router,
+    handle: Handle<SocketAddr>,
+) -> std::io::Result<BoxFuture<'static, std::io::Result<()>>> {
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    if let Some(tls) = tls {
+        let server = axum_server::from_tcp_rustls(listener, tls)?.handle(handle);
+        Ok(Box::pin(server.serve(service)))
+    } else {
+        let server = axum_server::from_tcp(listener)?.handle(handle);
+        Ok(Box::pin(server.serve(service)))
+    }
 }
 
 pub async fn run(config: Config) -> anyhow::Result<()> {
@@ -93,6 +117,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
     let listener = listener.into_std()?;
     let (app, state) = build_app(config.clone()).await?;
+
+    let api_listener = if let Some(api_addr) = config.api_listen {
+        Some(TcpListener::bind(api_addr).await?.into_std()?)
+    } else {
+        None
+    };
 
     // Stop listeners, samplers, and the signal handler on every return path,
     // including TLS setup or adapter readiness failures.
@@ -164,8 +194,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     // Two-phase shutdown: drain WS connections, then stop HTTP server.
     // Both TLS and non-TLS use axum_server::Handle for bounded graceful shutdown.
-    let handle = axum_server::Handle::new();
-    let shutdown_handle = handle.clone();
+    let handle = Handle::new();
+    let api_handle = Handle::new();
+    let shutdown_handles = [handle.clone(), api_handle.clone()];
     let shutdown_state = state.clone();
     let drain_period = config.shutdown_drain_period;
     let grace_period = config.shutdown_grace_period;
@@ -204,35 +235,44 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             "Grace period: stopping HTTP server with {}s timeout",
             grace_period
         );
-        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(grace_period)));
+        for handle in shutdown_handles {
+            handle.graceful_shutdown(Some(std::time::Duration::from_secs(grace_period)));
+        }
     });
 
-    if config.ssl.enabled {
-        let cert_path =
-            config.ssl.cert_path.as_deref().ok_or_else(|| {
+    let tls =
+        if config.ssl.enabled {
+            let cert_path = config.ssl.cert_path.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("ssl.cert_path is required when ssl.enabled = true")
             })?;
-        let key_path =
-            config.ssl.key_path.as_deref().ok_or_else(|| {
+            let key_path = config.ssl.key_path.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("ssl.key_path is required when ssl.enabled = true")
             })?;
 
-        let tls_config =
-            axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
-
-        let server = axum_server::from_tcp_rustls(listener, tls_config)?;
-        info!("rushsocket listening on {} (TLS)", addr);
-        wait_until_ready(&state).await?;
-        notify_ready();
-
-        server.handle(handle).serve(app.into_make_service()).await?;
+            Some(RustlsConfig::from_pem_file(cert_path, key_path).await?)
+        } else {
+            None
+        };
+    let main = prepare_server(listener, tls.clone(), app, handle)?;
+    let api = if let Some(listener) = api_listener {
+        info!("Private HTTP API listening on {}", listener.local_addr()?);
+        Some(prepare_server(
+            listener,
+            tls,
+            http::create_router(state.clone()),
+            api_handle,
+        )?)
     } else {
-        let server = axum_server::from_tcp(listener)?;
-        info!("rushsocket listening on {}", addr);
-        wait_until_ready(&state).await?;
-        notify_ready();
+        None
+    };
 
-        server.handle(handle).serve(app.into_make_service()).await?;
+    wait_until_ready(&state).await?;
+    info!(tls = config.ssl.enabled, "rushsocket listening on {}", addr);
+    notify_ready();
+    if let Some(api) = api {
+        tokio::try_join!(main, api)?;
+    } else {
+        main.await?;
     }
 
     if let Some(webhooks) = &state.webhooks
@@ -364,6 +404,10 @@ async fn compute_stats(state: &Arc<AppState>) -> serde_json::Value {
             "ws_received": metrics.ws_messages_received.load(std::sync::atomic::Ordering::Relaxed),
             "ws_sent": metrics.ws_messages_sent.load(std::sync::atomic::Ordering::Relaxed),
             "http_calls": metrics.http_calls.load(std::sync::atomic::Ordering::Relaxed),
+        },
+        "http_auth": {
+            "failures": metrics.http_auth_failures.load(std::sync::atomic::Ordering::Relaxed),
+            "throttled": metrics.http_auth_throttled.load(std::sync::atomic::Ordering::Relaxed),
         },
         "network": {
             "ws_bytes_received": ws_bytes_received,

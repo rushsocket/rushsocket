@@ -44,59 +44,45 @@ pub fn authenticate_app(
     params: &BTreeMap<String, String>,
     body: &[u8],
 ) -> Result<Arc<App>, AuthError> {
-    let app = state
-        .app_manager
-        .find_by_id(app_id)
-        .ok_or_else(|| auth_err(StatusCode::NOT_FOUND, "App not found"))?;
-
-    if !app.enabled {
-        return Err(auth_err(StatusCode::FORBIDDEN, "App disabled"));
-    }
-
-    let auth_signature = params
+    // Keep diagnostics server-side. Do not log paths, query strings or credentials.
+    let reject = |reason: &'static str| {
+        tracing::debug!(reason, "HTTP authentication failed");
+        auth_err(StatusCode::UNAUTHORIZED, "Authentication failed")
+    };
+    let signature = params
         .get("auth_signature")
-        .ok_or_else(|| auth_err(StatusCode::UNAUTHORIZED, "Missing auth_signature"))?;
-
-    if params.get("auth_key").map(|s| s.as_str()) != Some(app.key.as_str()) {
-        return Err(auth_err(StatusCode::UNAUTHORIZED, "Invalid auth key"));
+        .ok_or_else(|| reject("missing_signature"))?;
+    if params.get("auth_version").map(String::as_str) != Some("1.0") {
+        return Err(reject("version"));
     }
-
-    if params.get("auth_version").map(|s| s.as_str()) != Some("1.0") {
-        return Err(auth_err(StatusCode::UNAUTHORIZED, "Invalid auth_version"));
-    }
-
-    let ts_raw = params
+    let timestamp = params
         .get("auth_timestamp")
-        .ok_or_else(|| auth_err(StatusCode::UNAUTHORIZED, "Missing auth_timestamp"))?;
-    let ts: i64 = ts_raw
-        .parse()
-        .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, "Invalid auth_timestamp"))?;
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| reject("timestamp"))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let grace = state.config.auth_timestamp_grace_secs;
-    if ts.abs_diff(now) > grace {
-        tracing::warn!(reason = "expired_timestamp", "HTTP auth rejected");
-        return Err(auth_err(StatusCode::UNAUTHORIZED, "Expired auth_timestamp"));
+    if timestamp.abs_diff(now) > state.config.auth_timestamp_grace_secs {
+        return Err(reject("expired_timestamp"));
     }
 
-    if !body.is_empty() {
-        let expected = params
-            .get("body_md5")
-            .ok_or_else(|| auth_err(StatusCode::BAD_REQUEST, "Missing body_md5"))?;
-        let actual = body_md5(body);
-        if &actual != expected {
-            tracing::warn!(reason = "md5_mismatch", "HTTP auth rejected");
-            return Err(auth_err(StatusCode::BAD_REQUEST, "body_md5 mismatch"));
-        }
+    // Do the same signature work for an unknown app. A missing app can never
+    // pass, even if the supplied signature matches the dummy key.
+    let app = state.app_manager.find_by_id(app_id);
+    let secret = app.as_ref().map_or("", |app| app.secret.as_str());
+    let signed = verify_http_signature(secret, method, path, params, signature);
+    let app = app.ok_or_else(|| reject("unknown_app"))?;
+    if !signed || params.get("auth_key") != Some(&app.key) {
+        return Err(reject("credentials"));
     }
-
-    if !verify_http_signature(&app.secret, method, path, params, auth_signature) {
-        tracing::warn!(reason = "bad_signature", "HTTP auth rejected");
-        return Err(auth_err(StatusCode::UNAUTHORIZED, "Invalid signature"));
+    if !body.is_empty() && params.get("body_md5") != Some(&body_md5(body)) {
+        return Err(reject("body_digest"));
     }
-
+    // Only authenticated callers can learn that the app is disabled.
+    if !app.enabled {
+        return Err(auth_err(StatusCode::FORBIDDEN, "App disabled"));
+    }
     Ok(app)
 }
 
@@ -199,16 +185,16 @@ mod tests {
         let params = signed_params("rushsocket-secret", "POST", path, &[]);
         let err =
             authenticate_app(&state, "rushsocket-id", "POST", path, &params, b"{}").unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn authenticate_unknown_app_is_404() {
+    async fn authenticate_unknown_app_is_401() {
         let state = test_state(true);
         let path = "/apps/missing/channels";
         let params = signed_params("rushsocket-secret", "GET", path, &[]);
         let err = authenticate_app(&state, "missing", "GET", path, &params, &[]).unwrap_err();
-        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -274,7 +260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticate_md5_mismatch_is_400() {
+    async fn authenticate_md5_mismatch_is_401() {
         let state = test_state(true);
         let path = "/apps/rushsocket-id/events";
         let params = signed_params(
@@ -285,7 +271,7 @@ mod tests {
         );
         let err =
             authenticate_app(&state, "rushsocket-id", "POST", path, &params, b"{}").unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
     }
 
     fn resign(params: &mut BTreeMap<String, String>, method: &str, path: &str) {

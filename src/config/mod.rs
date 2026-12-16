@@ -53,6 +53,15 @@ pub struct Config {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// When set, only this private listener serves HTTP API and health routes.
+    #[serde(default)]
+    pub api_listen: Option<std::net::SocketAddr>,
+    /// Exact browser origins permitted to read REST responses. Empty disables CORS.
+    #[serde(default)]
+    pub api_cors_origins: Vec<String>,
+    /// Failed REST authentications per TCP peer. Zero disables throttling.
+    #[serde(default = "default_max_http_auth_failures_per_minute")]
+    pub max_http_auth_failures_per_minute: u32,
     #[serde(default = "default_metrics_port")]
     pub metrics_port: u16,
     #[serde(default = "default_true")]
@@ -151,6 +160,9 @@ impl Default for Config {
         Self {
             host: default_host(),
             port: default_port(),
+            api_listen: None,
+            api_cors_origins: Vec::new(),
+            max_http_auth_failures_per_minute: default_max_http_auth_failures_per_minute(),
             metrics_port: default_metrics_port(),
             metrics_enabled: true,
             ssl: SslConfig::default(),
@@ -304,6 +316,9 @@ fn default_max_http_event_body_kb() -> usize {
 fn default_max_http_batch_body_kb() -> usize {
     1280
 }
+fn default_max_http_auth_failures_per_minute() -> u32 {
+    30
+}
 fn default_max_concurrent_http_requests() -> usize {
     256
 }
@@ -322,6 +337,9 @@ pub fn limit_to_usize(v: i64) -> usize {
 const ROOT_KEYS: &[&str] = &[
     "host",
     "port",
+    "api_listen",
+    "api_cors_origins",
+    "max_http_auth_failures_per_minute",
     "metrics_port",
     "metrics_enabled",
     "metrics_host",
@@ -448,6 +466,30 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(addr) = self.api_listen {
+            let private = match addr.ip().to_canonical() {
+                std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+                std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+            };
+            if !private || addr.port() == 0 {
+                return Err(
+                    "api_listen requires a loopback or private IP and a nonzero port".into(),
+                );
+            }
+        }
+        for origin in &self.api_cors_origins {
+            if origin.contains('*')
+                || !reqwest::Url::parse(origin).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.origin().ascii_serialization() == *origin
+                })
+            {
+                return Err(
+                    "api_cors_origins requires exact HTTP(S) origins without paths or wildcards"
+                        .into(),
+                );
+            }
+        }
         if self.max_concurrent_http_requests > tokio::sync::Semaphore::MAX_PERMITS {
             return Err("max_concurrent_http_requests exceeds the runtime semaphore limit".into());
         }
@@ -484,6 +526,9 @@ impl Config {
             }
         }
         for app in &self.apps {
+            if app.secret.trim().is_empty() {
+                return Err("app secret must not be empty".into());
+            }
             match app.client_event_mode.as_str() {
                 "all" | "members" | "none" => {}
                 other => {
@@ -541,6 +586,73 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_api_listener_and_origins() {
+        for listen in [
+            "0.0.0.0:6002",
+            "[::]:6002",
+            "192.0.2.10:6002",
+            "127.0.0.1:0",
+        ] {
+            let cfg = Config {
+                api_listen: Some(listen.parse().unwrap()),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "{listen}");
+        }
+        for listen in [
+            "127.0.0.1:6002",
+            "[::1]:6002",
+            "10.2.3.4:6002",
+            "[fd00::1]:6002",
+        ] {
+            let cfg = Config {
+                api_listen: Some(listen.parse().unwrap()),
+                ..Default::default()
+            };
+            cfg.validate().unwrap();
+        }
+        for origin in [
+            "*",
+            "null",
+            "https://*.example.org",
+            "https://example.org/path",
+            "http://user@host",
+            "file:///",
+        ] {
+            let cfg = Config {
+                api_cors_origins: vec![origin.into()],
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "{origin}");
+        }
+        let mut cfg = Config::default();
+        cfg.apps[0].secret = " ".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn load_private_api_settings() {
+        use std::io::Write;
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        file.write_all(
+            br#"
+api_listen = "127.0.0.1:6002"
+api_cors_origins = ["https://example.org", "http://localhost:8000"]
+max_http_auth_failures_per_minute = 15
+[[apps]]
+id = "fixture"
+key = "fixture-key"
+secret = "fixture-secret"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load(file.path().to_str().unwrap()).unwrap();
+        assert_eq!(cfg.api_listen, Some("127.0.0.1:6002".parse().unwrap()));
+        assert_eq!(cfg.api_cors_origins.len(), 2);
+        assert_eq!(cfg.max_http_auth_failures_per_minute, 15);
+    }
 
     #[test]
     fn validate_rejects_timer_overflow() {

@@ -87,7 +87,7 @@ curl -sSfL https://raw.githubusercontent.com/rushsocket/rushsocket/main/install.
 To install a specific version:
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/rushsocket/rushsocket/main/install.sh | sudo bash -s -- v1.2.2
+curl -sSfL https://raw.githubusercontent.com/rushsocket/rushsocket/main/install.sh | sudo bash -s -- v1.2.3
 ```
 
 Supported platforms: **Linux** and **macOS** only. Windows is not supported.
@@ -160,6 +160,9 @@ mode = "full"
 debug = false
 
 # --- HTTP hardening ---
+# api_listen = "127.0.0.1:6002"      # Optional private REST and health listener
+api_cors_origins = []                # Exact browser origins for REST
+max_http_auth_failures_per_minute = 30
 max_http_event_body_kb = 64          # Body limit for POST /events (KB)
 max_http_batch_body_kb = 1280        # Body limit for POST /batch_events (KB)
 max_concurrent_http_requests = 256   # Max concurrent API requests (0 = unlimited)
@@ -235,7 +238,10 @@ max_message_size_in_kb = 40
 | Option | Default | Description |
 |---|---|---|
 | `host` | `"127.0.0.1"` | Bind address (IP literal only, not a hostname). Use `0.0.0.0` to listen on all interfaces. |
-| `port` | `6001` | WebSocket + HTTP API port |
+| `port` | `6001` | Main listener for WebSockets and, by default, HTTP API and health checks |
+| `api_listen` | unset | Optional private IP and port for REST and health checks. See [Private HTTP API](#private-http-api). |
+| `api_cors_origins` | `[]` | Exact allowed HTTP(S) origins for REST responses. Empty disables cross-origin sharing. |
+| `max_http_auth_failures_per_minute` | `30` | Failed REST authentications per TCP peer per node. Zero disables this limit. |
 | `metrics_host` | `"127.0.0.1"` | Stats/health bind (IP literal only, independent of WS `host`). `"localhost"` fails load. |
 | `metrics_enabled` | `true` | Enable the stats/health server |
 | `metrics_port` | `9100` | Stats server port |
@@ -274,7 +280,7 @@ max_message_size_in_kb = 40
 | `client_event_mode` | `"all"` | Allow client events: `"all"` (any subscribed client), `"members"` (only presence channel members), or `"none"` (disabled) |
 | `enable_user_authentication` | `true` | Enable `pusher:signin` |
 | `enable_cache_channels` | `true` | Enable cache channel replay for new subscribers |
-| `allowed_origins` | `[]` | CORS origins — empty allows all |
+| `allowed_origins` | `[]` | WebSocket handshake origin allowlist. Empty allows all. |
 | `webhook_url` | — | URL to receive webhook POST requests |
 | `webhook_batch_ms` | `1000` | Webhook batching interval in milliseconds (must be ≥ 1). Also flushes at 10 events. |
 | `enable_subscription_count_webhook` | `false` | Enable `subscription_count` webhook events |
@@ -317,7 +323,7 @@ rushsocket --config /etc/rushsocket/config.toml
 
 ## 🌐 HTTP REST API
 
-rushsocket exposes a Pusher-compatible HTTP REST API on the main port (`6001` by default). All endpoints use HMAC-SHA256 authentication, identical to the Pusher HTTP API.
+The Pusher-compatible REST API requires HMAC-SHA256 signatures on all `/apps/` routes. By default it shares the WebSocket port. Use [a private listener](#private-http-api) to restrict access to backend services.
 
 | Method | Endpoint | Description |
 |---|---|---|
@@ -332,6 +338,35 @@ rushsocket exposes a Pusher-compatible HTTP REST API on the main port (`6001` by
 `GET /apps/{app_id}/channels/{channel}` returns `{"occupied": true|false}` unless you request attributes: `?info=subscription_count` and, for presence channels, `?info=user_count` (same opt-in as the list endpoint).
 
 `POST /apps/{app_id}/batch_events` requires at least one event. The server checks the entire batch against the app's remaining quota before caching or publishing any event. If the quota is insufficient, the server returns HTTP 429 and the batch consumes no quota. Split batches larger than a full second's allowance into smaller requests.
+
+### Private HTTP API
+
+For a public WebSocket deployment, keep the signed REST API on a private interface. With a reverse proxy and backend on the same machine, add these root settings above any TOML tables. Keep your existing app settings.
+
+```toml
+host = "127.0.0.1"
+port = 6001
+api_listen = "127.0.0.1:6002"
+metrics_host = "127.0.0.1"
+api_cors_origins = []
+max_http_auth_failures_per_minute = 30
+```
+
+- Forward WebSocket upgrades for `/app/{key}` to port 6001. In this mode the main port serves only WebSockets.
+- Point the backend publisher and REST SDK at port 6002. Move probes for `/`, `/ready` and `/accept-traffic` there too. Keep the separate metrics port private.
+- For a remote backend, bind the API to an RFC 1918 IPv4 address or IPv6 unique local address. Restrict access to the trusted services in your firewall. Both listeners use the same `[ssl]` settings. For TLS, connect with a hostname covered by the certificate.
+- Startup fails if either configured port cannot bind. Omitting `api_listen` restores the shared listener. When using the library in split mode, serve `http::create_router(state)` separately from the router returned by `server::build_app`.
+- Keep app secrets in server configuration. Replace sample credentials before deployment. The browser needs only the public app key. Use private channels and server-side subscription authorization for restricted data.
+
+### Authentication failures and browser origins
+
+Unauthenticated requests to API handlers receive the same HTTP 401 response for unknown apps, incorrect signatures, invalid timestamps and body digest failures. A correctly authenticated request for a disabled app receives HTTP 403. Signed requests still undergo normal payload validation.
+
+The failure budget starts full and refills continuously. At the default of 30 failures per minute, one attempt becomes available every two seconds. Once exhausted, requests from that peer receive HTTP 429 with `Retry-After` before authentication, including legitimate requests until capacity returns. Successful requests consume no failure budget. WebSockets and health checks are independent.
+
+The limiter uses the TCP peer IP and ignores forwarding headers. Clients behind one proxy share a budget. Apply per-client limits at the proxy and keep backend traffic on the private listener. Embedded servers should use `into_make_service_with_connect_info::<SocketAddr>()`. Requests without peer information share a fallback budget. Each router tracks up to 16,384 peer addresses, then uses the fallback for additional peers until space is available.
+
+REST CORS is off by default. To permit a specific browser origin, set `api_cors_origins = ["https://console.example.org"]` at the root of the file. Use exact origins with no path, trailing slash or wildcard. This setting controls browser access to responses. It does not grant API permissions. WebSocket origin checks use the separate per-app `allowed_origins` setting.
 
 ### 🔑 Authentication
 
@@ -458,7 +493,7 @@ $valid = hash_equals($expected, $signature);
 
 ## 💚 Health & Readiness
 
-Health and readiness endpoints are available on the main port (`6001`).
+Health and readiness endpoints follow the REST API to `api_listen` when configured. Otherwise they use the main port.
 
 ### `GET /`
 
@@ -499,6 +534,8 @@ Returns rich JSON metrics including:
 - 📱 **Per-app breakdown** — all metrics segmented by app ID
 
 Stats are computed every 2 seconds in a background task. Process and system metrics are read via `spawn_blocking` to avoid blocking the async runtime.
+
+`http_auth.failures` counts HTTP 401 responses. `http_auth.throttled` counts requests blocked by the authentication failure limiter. Both counters are cumulative per process. The server logs a warning when a peer exhausts its budget. Debug logging records failure categories without credentials or signed URLs.
 
 `messages.http_calls` counts requests to the REST API, including errors. The HTTP byte counters measure request and response body data as the server reads and writes it. They exclude headers, health checks and WebSocket upgrades.
 
@@ -589,50 +626,11 @@ For certificate renewal, restart rushsocket after renewing to reload the new cer
 
 ## ☁️ Cloudflare (WSS Proxy)
 
-You can use Cloudflare as a reverse proxy to handle TLS termination and DDoS protection — no need to configure TLS certificates on rushsocket itself.
+Use a TLS reverse proxy for the public WebSocket endpoint and keep the [HTTP API private](#private-http-api).
 
-### 🛠️ Setup
-
-**1️⃣ Point your domain to your server** in Cloudflare DNS with the proxy enabled (orange cloud).
-
-**2️⃣ Configure rushsocket to listen on a Cloudflare-compatible port.** Cloudflare only proxies WebSocket traffic on specific ports:
-
-#### 🔐 Ports that support HTTPS/WSS (recommended)
-
-| Port | Notes |
-|---|---|
-| `443` | Standard HTTPS |
-| `2053` | |
-| `2083` | |
-| `2087` | |
-| `2096` | |
-| `8443` | Common alternative HTTPS |
-
-#### 🔓 Ports that support HTTP/WS only
-
-| Port | Notes |
-|---|---|
-| `80` | Standard HTTP |
-| `8080` | |
-| `8880` | |
-| `2052` | |
-| `2082` | |
-| `2086` | |
-| `2095` | |
-
-For WSS (secure WebSocket), use one of the HTTPS ports. The recommended setup:
-
-```toml
-# config.toml — rushsocket listens on 443, Cloudflare handles TLS
-port = 443
-
-[ssl]
-enabled = false   # Cloudflare terminates TLS, rushsocket receives plain WS
-```
-
-**3️⃣ Set Cloudflare SSL/TLS mode to "Flexible"** (Cloudflare encrypts client-to-edge, sends plain HTTP/WS to your origin) or **"Full"** if you also enable TLS on rushsocket.
-
-**4️⃣ Update your client:**
+1. Enable the Cloudflare proxy for your WebSocket hostname. Set [Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/) and configure a valid certificate for the origin hostname on the reverse proxy.
+2. Forward only `/app/{key}` WebSocket upgrades to the main listener on loopback. Keep `/apps/*`, the health routes and metrics off the public hostname. Restrict direct access to the origin.
+3. Configure the browser to use WSS.
 
 ```js
 const pusher = new Pusher('your-app-key', {
@@ -645,7 +643,7 @@ const pusher = new Pusher('your-app-key', {
 });
 ```
 
-☁️ Cloudflare has a WebSocket idle timeout of 100 seconds. rushsocket's default `server_ping_interval` of 60 seconds keeps the connection alive well within this limit.
+Set `server_ping_interval` below any idle timeouts on the proxy path.
 
 ---
 
@@ -741,7 +739,7 @@ src/
 
 | Port | Purpose |
 |---|---|
-| `6001` | 🔌 WebSocket connections + HTTP REST API + health/readiness endpoints |
+| `6001` | 🔌 WebSockets, plus REST and health checks unless moved to `api_listen` |
 | `9100` | 📊 Stats (`/stats`) and health check (`/health`) — only when `metrics_enabled = true` |
 
 ---

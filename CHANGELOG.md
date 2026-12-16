@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.2.3 - 2026-12-17
+
+- Set `api_listen` to move the REST API and health checks to a private listener. Both listeners share the TLS configuration. Existing configurations keep one port.
+- Failed REST authentication now returns a generic HTTP 401, including unknown app IDs and missing or incorrect body digests. Disabled apps return HTTP 403 only after successful authentication.
+- Failed authentication is limited to 30 attempts per minute per TCP peer by default. Throttled requests receive HTTP 429 with `Retry-After`. The stats endpoint reports failures and throttled requests separately.
+- REST CORS is now off by default. Set `api_cors_origins` for browser integrations that need cross-origin responses. WebSocket origin settings are unchanged.
+- Blank app secrets are rejected. New Linux installations generate 32-byte secrets. Upgrades preserve existing credentials.
+
 ## 1.2.2 - 2026-12-12
 
 - REST broadcasts encode the payload once across all target channels. WebSocket delivery and presence replies copy less data.
