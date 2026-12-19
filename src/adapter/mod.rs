@@ -18,6 +18,24 @@ pub struct ChannelInfo {
     pub user_count: Option<usize>,
 }
 
+/// Why a presence join could not be committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceError {
+    Full,
+    Unavailable,
+}
+
+impl std::fmt::Display for PresenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Full => "Over presence member limit",
+            Self::Unavailable => "Presence service unavailable",
+        })
+    }
+}
+
+impl std::error::Error for PresenceError {}
+
 /// Result of atomic connection admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
@@ -125,8 +143,7 @@ pub trait Adapter: Send + Sync + 'static {
     ) -> bool;
 
     /// Atomically check presence member limit, add a member, and return the current members.
-    /// Returns `Ok((is_new, members))` on success, `Err(())` if over limit.
-    #[allow(clippy::result_unit_err)]
+    /// Returns whether this is the first socket for the user and the updated roster.
     async fn try_add_presence_member(
         &self,
         app_id: &str,
@@ -135,7 +152,7 @@ pub trait Adapter: Send + Sync + 'static {
         user_id: &str,
         user_info: &serde_json::Value,
         _max_members: usize,
-    ) -> Result<(bool, HashMap<String, serde_json::Value>), ()> {
+    ) -> Result<(bool, HashMap<String, serde_json::Value>), PresenceError> {
         // Default: no atomic check, just add and fetch members
         let is_new = self
             .add_presence_member(app_id, channel, socket_id, user_id, user_info)
@@ -182,6 +199,11 @@ pub trait Adapter: Send + Sync + 'static {
     /// Get local-only channels (no cluster fan-out).
     async fn get_local_channels(&self, app_id: &str) -> Vec<String> {
         self.get_channels(app_id).await
+    }
+
+    /// Number of channels on this node. Metrics only need the count.
+    async fn get_local_channel_count(&self, app_id: &str) -> usize {
+        self.get_local_channels(app_id).await.len()
     }
 
     /// Track a user->socket mapping (for terminate API).

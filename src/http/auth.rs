@@ -7,32 +7,13 @@ use axum::http::StatusCode;
 use md5::{Digest, Md5};
 
 use crate::app::App;
-use crate::auth as crypto;
+pub use crate::auth::verify_http_signature;
 use crate::state::AppState;
 
 pub type AuthError = (StatusCode, Json<serde_json::Value>);
 
 fn auth_err(code: StatusCode, msg: &str) -> AuthError {
     (code, Json(serde_json::json!({"error": msg})))
-}
-
-/// Verify a Pusher HTTP API request signature with constant-time compare.
-pub fn verify_http_signature(
-    secret: &str,
-    method: &str,
-    path: &str,
-    query_params: &BTreeMap<String, String>,
-    auth_signature: &str,
-) -> bool {
-    let query_string: String = query_params
-        .iter()
-        .filter(|(k, _)| k.as_str() != "auth_signature")
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let expected = crypto::sign_http_request(secret, method, path, &query_string);
-    crypto::constant_time_eq(expected.as_bytes(), auth_signature.as_bytes())
 }
 
 /// Shared REST authenticator for all `/apps/{id}/*` routes.
@@ -97,6 +78,7 @@ pub fn body_md5(body: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::app::static_manager::StaticAppManager;
+    use crate::auth as crypto;
     use crate::config::Config;
     use crate::state::AppState;
     use std::sync::Arc;
@@ -360,6 +342,34 @@ mod tests {
         params.insert("auth_signature".to_string(), sig);
         let err = authenticate_app(&state, "rushsocket-id", "GET", path, &params, &[]).unwrap_err();
         assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn canonical_query_matches_independent_hmac_vectors() {
+        // Python hmac.digest with SHA-256 over the UTF-8 method, path and decoded query.
+        let path = "/apps/123/channels";
+        let mut params = BTreeMap::from([("auth_signature".into(), "excluded".into())]);
+        let verify = |params: &BTreeMap<String, String>, sig: &str| {
+            verify_http_signature("test-secret", "GET", path, params, sig)
+        };
+        assert!(verify(
+            &params,
+            "b086c9e705bb7b8023b57d79970c4fcdc701225bd269678b131f044539a42abe"
+        ));
+        for (key, value) in [
+            ("z", "1=2"),
+            ("filter_by_prefix", "@café"),
+            ("a", ""),
+            ("info", "user_count,subscription_count"),
+            ("b", "space plus+"),
+        ] {
+            params.insert(key.into(), value.into());
+        }
+        let sig = "c1925a28dc1276166061b4a73a29f20e7800a3bec55597534e53da8cdc776e58";
+        assert!(verify(&params, sig));
+        assert!(!verify(&params, &sig.to_uppercase()));
+        params.remove("a");
+        assert!(!verify(&params, sig));
     }
 
     #[test]

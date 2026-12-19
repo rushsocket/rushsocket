@@ -19,39 +19,71 @@ impl RedisCache {
     }
 
     fn namespaced(&self, key: &str) -> String {
-        namespaced_key(&self.prefix, key)
+        format!("{}:{key}", self.prefix)
     }
-}
 
-pub(crate) fn namespaced_key(prefix: &str, key: &str) -> String {
-    format!("{prefix}:{key}")
+    async fn connection(&self) -> Option<deadpool_redis::Connection> {
+        self.pool
+            .get()
+            .await
+            .inspect_err(|e| tracing::warn!("Redis cache connection failed: {e}"))
+            .ok()
+    }
 }
 
 #[async_trait]
 impl CacheDriver for RedisCache {
     async fn get(&self, key: &str) -> Option<String> {
-        let mut conn = self.pool.get().await.ok()?;
-        let k = self.namespaced(key);
-        conn.get(&k).await.ok()
+        self.connection()
+            .await?
+            .get::<_, Option<String>>(self.namespaced(key))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("Redis cache read failed: {e}");
+                None
+            })
     }
 
     async fn set(&self, key: &str, value: &str, ttl_secs: u64) {
-        if let Ok(mut conn) = self.pool.get().await {
-            let k = self.namespaced(key);
-            let _: Result<(), _> = conn.set_ex(&k, value, ttl_secs).await;
+        let Some(mut conn) = self.connection().await else {
+            return;
+        };
+        let key = self.namespaced(key);
+        let result: redis::RedisResult<()> = if ttl_secs == 0 {
+            conn.del(key).await
+        } else {
+            conn.set_ex(key, value, ttl_secs).await
+        };
+        if let Err(e) = result {
+            tracing::warn!("Redis cache write failed: {e}");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::namespaced_key;
+    use super::*;
 
-    #[test]
-    fn prefix_is_applied_inside_driver() {
-        assert_eq!(
-            namespaced_key("rushsocket", "cache:app:private-cache-foo"),
-            "rushsocket:cache:app:private-cache-foo"
-        );
+    #[tokio::test]
+    async fn zero_ttl_removes_the_previous_namespaced_value() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("REDIS_URL") else {
+            return Ok(());
+        };
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let cache = RedisCache::new(&url, &prefix)?;
+        let key = "cache:app:private-cache-room";
+        let mut conn = redis::Client::open(url)?
+            .get_multiplexed_async_connection()
+            .await?;
+        let stored = format!("{prefix}:{key}");
+
+        cache.set(key, "previous", 60).await;
+        assert_eq!(conn.get::<_, String>(&stored).await?, "previous");
+        assert_eq!(cache.get(key).await.as_deref(), Some("previous"));
+
+        cache.set(key, "new", 0).await;
+        assert_eq!(cache.get(key).await, None);
+        assert!(!conn.exists::<_, bool>(&stored).await?);
+        Ok(())
     }
 }

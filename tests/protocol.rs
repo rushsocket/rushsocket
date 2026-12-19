@@ -1,50 +1,20 @@
 //! In-process protocol and REST tests (local adapter).
-//! Redis live tests live under `src/adapter/redis` and skip unless `REDIS_URL` is set.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod common;
 
+use std::time::Duration;
+
+use common::{
+    APP_ID, KEY, SECRET, Ws, channel_auth, recv_json_timeout, sign_query,
+    socket_id_from_established, spawn_server,
+};
 use futures_util::{SinkExt, StreamExt};
 use rushsocket::config::Config;
 use rushsocket::server::build_app;
-use rushsocket::state::AppState;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-const SECRET: &str = "rushsocket-secret";
-const KEY: &str = "rushsocket-key";
-const APP_ID: &str = "rushsocket-id";
-
-struct TestServer {
-    http: String,
-    ws: String,
-    state: Arc<AppState>,
-}
-
-async fn spawn_server(config: Config) -> TestServer {
-    let (app, state) = build_app(config).await.expect("build_app");
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    for _ in 0..50 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    TestServer {
-        http: format!("http://{addr}"),
-        ws: format!("ws://{addr}/app/{KEY}"),
-        state,
-    }
-}
 
 async fn connect_ws(url: &str) -> (Value, Ws) {
     let (mut ws, _) = connect_async(url).await.expect("ws connect");
@@ -54,18 +24,15 @@ async fn connect_ws(url: &str) -> (Value, Ws) {
 }
 
 async fn recv_json(ws: &mut Ws) -> Value {
-    let next = tokio::time::timeout(Duration::from_secs(3), ws.next())
-        .await
-        .expect("recv timeout")
-        .expect("stream closed")
-        .expect("ws error");
-    match next {
-        Message::Text(t) => serde_json::from_str(&t).expect("json"),
-        other => panic!("unexpected frame {other:?}"),
-    }
+    recv_json_timeout(ws, Duration::from_secs(3)).await
 }
 
-async fn assert_close_code(ws: &mut Ws, expected: u16) {
+async fn assert_error_and_close(ws: &mut Ws, expected: u16) -> Value {
+    let message = recv_json(ws).await;
+    assert_eq!(message["event"], "pusher:error");
+    let data: Value = serde_json::from_str(message["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data["code"], expected);
+
     let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await
         .expect("close timeout")
@@ -75,41 +42,27 @@ async fn assert_close_code(ws: &mut Ws, expected: u16) {
         panic!("expected close code {expected}, got {frame:?}");
     };
     assert_eq!(u16::from(close.code), expected);
+    data
 }
 
-fn socket_id_from_established(msg: &Value) -> String {
-    let data = msg["data"].as_str().expect("double-encoded data");
-    let inner: Value = serde_json::from_str(data).unwrap();
-    inner["socket_id"].as_str().unwrap().to_string()
-}
-
-fn sign_query(method: &str, path: &str, extra: &[(&str, String)]) -> String {
-    let mut params = BTreeMap::new();
-    params.insert("auth_key".to_string(), KEY.to_string());
-    params.insert(
-        "auth_timestamp".to_string(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .to_string(),
-    );
-    params.insert("auth_version".to_string(), "1.0".to_string());
-    for (k, v) in extra {
-        params.insert((*k).to_string(), v.clone());
+#[tokio::test]
+async fn binary_json_and_text_share_dispatch_and_metrics() {
+    let srv = spawn_server(Config::default()).await;
+    let (_, mut ws) = connect_ws(&srv.ws).await;
+    let ping = r#"{"event":"pusher:ping"}"#;
+    ws.send(Message::binary(vec![0xff])).await.unwrap();
+    ws.send(Message::binary(ping.as_bytes())).await.unwrap();
+    ws.send(Message::text(ping)).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(recv_json(&mut ws).await["event"], "pusher:pong");
     }
-    let qs: String = params
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let sig = rushsocket::auth::sign_http_request(SECRET, method, path, &qs);
-    format!("{qs}&auth_signature={sig}")
-}
-
-fn channel_auth(socket_id: &str, channel: &str) -> String {
-    let sig = rushsocket::auth::sign(SECRET, &format!("{socket_id}:{channel}"));
-    format!("{KEY}:{sig}")
+    let metrics = &srv.state.metrics;
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(metrics.ws_messages_received.load(ordering), 3);
+    assert_eq!(
+        metrics.ws_bytes_received.load(ordering),
+        1 + 2 * ping.len() as u64
+    );
 }
 
 #[tokio::test]
@@ -170,11 +123,33 @@ async fn connection_quota_uses_4004() {
     let srv = spawn_server(cfg).await;
     let (_est, _hold) = connect_ws(&srv.ws).await;
     let (mut ws2, _) = connect_async(&srv.ws).await.expect("second connect");
-    let msg = recv_json(&mut ws2).await;
-    assert_eq!(msg["event"], "pusher:error");
-    let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
-    assert_eq!(data["code"], 4004);
-    assert_close_code(&mut ws2, 4004).await;
+    assert_error_and_close(&mut ws2, 4004).await;
+}
+
+#[tokio::test]
+async fn unknown_and_disabled_apps_have_distinct_close_codes() {
+    let mut cfg = Config::default();
+    cfg.apps[0].enabled = false;
+    let srv = spawn_server(cfg).await;
+    let (mut unknown, _) = connect_async(srv.ws.replace(KEY, "missing")).await.unwrap();
+    assert_error_and_close(&mut unknown, 4001).await;
+    let (mut disabled, _) = connect_async(&srv.ws).await.unwrap();
+    assert_error_and_close(&mut disabled, 4003).await;
+    assert_eq!(srv.state.adapter.get_connection_count(APP_ID).await, 0);
+}
+
+#[tokio::test]
+async fn memory_threshold_rejects_without_reserving_a_connection() {
+    let srv = spawn_server(Config::default()).await;
+    srv.state
+        .set_memory_percent(srv.state.config.memory_threshold_percent);
+    let (mut ws, _) = connect_async(&srv.ws).await.unwrap();
+    let data = assert_error_and_close(&mut ws, 4009).await;
+    assert_eq!(data["message"], "Memory usage too high");
+    assert_eq!(srv.state.adapter.get_connection_count(APP_ID).await, 0);
+    srv.state.set_memory_percent(0.0);
+    let (_, _connected) = connect_ws(&srv.ws).await;
+    assert_eq!(srv.state.adapter.get_connection_count(APP_ID).await, 1);
 }
 
 #[tokio::test]
@@ -186,7 +161,10 @@ async fn client_event_on_public_is_rejected() {
     ))
     .await
     .unwrap();
-    let _ = recv_json(&mut ws).await;
+    assert_eq!(
+        recv_json(&mut ws).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
     ws.send(Message::Text(
         r#"{"event":"client-hello","channel":"public-ok","data":{}}"#.into(),
     ))
@@ -203,8 +181,8 @@ async fn client_event_on_private_is_forwarded() {
     let (est_b, mut b) = connect_ws(&srv.ws).await;
     let sid_a = socket_id_from_established(&est_a);
     let sid_b = socket_id_from_established(&est_b);
-    let auth_a = channel_auth(&sid_a, "private-chat");
-    let auth_b = channel_auth(&sid_b, "private-chat");
+    let auth_a = channel_auth(&sid_a, "private-chat", None);
+    let auth_b = channel_auth(&sid_b, "private-chat", None);
     a.send(Message::Text(
         format!(
             r#"{{"event":"pusher:subscribe","data":{{"channel":"private-chat","auth":"{auth_a}"}}}}"#
@@ -347,7 +325,7 @@ async fn cache_name_families_are_independent_keys() {
 
     let (est, mut ws) = connect_ws(&srv.ws).await;
     let sid = socket_id_from_established(&est);
-    let auth = channel_auth(&sid, "private-cache-foo");
+    let auth = channel_auth(&sid, "private-cache-foo", None);
     ws.send(Message::Text(
         format!(
             r#"{{"event":"pusher:subscribe","data":{{"channel":"private-cache-foo","auth":"{auth}"}}}}"#
@@ -368,11 +346,7 @@ async fn closing_emits_4200() {
     let srv = spawn_server(Config::default()).await;
     let (_est, mut ws) = connect_ws(&srv.ws).await;
     srv.state.set_closing();
-    let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["event"], "pusher:error");
-    let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
-    assert_eq!(data["code"], 4200);
-    assert_close_code(&mut ws, 4200).await;
+    assert_error_and_close(&mut ws, 4200).await;
 }
 
 #[tokio::test]
@@ -384,12 +358,8 @@ async fn oversized_frame_reports_the_limit_before_closing() {
     ws.send(Message::Text("x".repeat(1025).into()))
         .await
         .unwrap();
-    let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["event"], "pusher:error");
-    let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
+    let data = assert_error_and_close(&mut ws, 4009).await;
     assert_eq!(data["message"], "Message too large");
-    assert_eq!(data["code"], 4009);
-    assert_close_code(&mut ws, 4009).await;
 }
 
 #[tokio::test]
@@ -402,16 +372,18 @@ async fn unanswered_ping_closes_with_4201() {
     .await;
     let (_, mut ws) = connect_ws(&srv.ws).await;
     assert_eq!(recv_json(&mut ws).await["event"], "pusher:ping");
-    assert_eq!(recv_json(&mut ws).await["event"], "pusher:error");
-    assert_close_code(&mut ws, 4201).await;
+    assert_error_and_close(&mut ws, 4201).await;
 }
 
 #[tokio::test]
 async fn closing_rejects_new_ws_with_503() {
     let srv = spawn_server(Config::default()).await;
     srv.state.set_closing();
-    let err = connect_async(&srv.ws).await;
-    assert!(err.is_err());
+    let err = connect_async(&srv.ws).await.unwrap_err();
+    let tokio_tungstenite::tungstenite::Error::Http(response) = err else {
+        panic!("expected an HTTP rejection, got {err}");
+    };
+    assert_eq!(response.status(), 503);
 }
 
 #[tokio::test]
@@ -522,7 +494,10 @@ async fn rest_get_channel_default_is_occupied_only() {
     ))
     .await
     .unwrap();
-    let _ = recv_json(&mut ws).await;
+    assert_eq!(
+        recv_json(&mut ws).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
 
     let path = format!("/apps/{APP_ID}/channels/pub-info");
     let qs = sign_query("GET", &path, &[]);
@@ -548,7 +523,10 @@ async fn rest_get_channel_default_is_occupied_only() {
 }
 
 fn signin_frame(socket_id: &str, user_id: &str) -> String {
-    let user_data = format!(r#"{{"id":"{user_id}"}}"#);
+    signin_with_data(socket_id, &json!({"id": user_id}).to_string())
+}
+
+fn signin_with_data(socket_id: &str, user_data: &str) -> String {
     let sig = rushsocket::auth::sign(SECRET, &format!("{socket_id}::user::{user_data}"));
     serde_json::json!({
         "event": "pusher:signin",
@@ -571,11 +549,7 @@ async fn terminate_sends_error_and_close_to_signed_in_socket() {
         post_status(&srv.http, "users/alice/terminate_connections", "{}").await,
         200
     );
-    let msg = recv_json(&mut ws).await;
-    assert_eq!(msg["event"], "pusher:error");
-    let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
-    assert_eq!(data["code"], 4009);
-    assert_close_code(&mut ws, 4009).await;
+    assert_error_and_close(&mut ws, 4009).await;
 }
 
 #[tokio::test]
@@ -584,39 +558,55 @@ async fn signin_removes_previous_user_mapping_when_id_changes() {
     let (est, mut ws) = connect_ws(&srv.ws).await;
     let socket_id = socket_id_from_established(&est);
 
-    ws.send(Message::Text(signin_frame(&socket_id, "user-a").into()))
-        .await
-        .unwrap();
-    let ok = recv_json(&mut ws).await;
-    assert_eq!(ok["event"], "pusher:signin_success");
+    let adapter = &srv.state.adapter;
+    for user in ["user-a", "user-a", "user-b"] {
+        ws.send(Message::text(signin_frame(&socket_id, user)))
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut ws).await["event"], "pusher:signin_success");
+        assert_eq!(adapter.get_sockets_for_user(APP_ID, user).await.len(), 1);
+    }
+    assert!(
+        adapter
+            .get_sockets_for_user(APP_ID, "user-a")
+            .await
+            .is_empty()
+    );
+}
 
-    ws.send(Message::Text(signin_frame(&socket_id, "user-a").into()))
+#[tokio::test]
+async fn rejected_signin_preserves_the_existing_session() {
+    let srv = spawn_server(Config::default()).await;
+    let (est, mut ws) = connect_ws(&srv.ws).await;
+    let socket_id = socket_id_from_established(&est);
+    ws.send(Message::text(signin_frame(&socket_id, "alice")))
         .await
         .unwrap();
-    let _ = recv_json(&mut ws).await;
-    let still_a = srv
-        .state
-        .adapter
-        .get_sockets_for_user(APP_ID, "user-a")
-        .await;
-    assert_eq!(still_a.len(), 1);
+    assert_eq!(recv_json(&mut ws).await["event"], "pusher:signin_success");
 
-    ws.send(Message::Text(signin_frame(&socket_id, "user-b").into()))
-        .await
-        .unwrap();
-    let _ = recv_json(&mut ws).await;
-    let after_a = srv
-        .state
-        .adapter
-        .get_sockets_for_user(APP_ID, "user-a")
-        .await;
-    let after_b = srv
-        .state
-        .adapter
-        .get_sockets_for_user(APP_ID, "user-b")
-        .await;
-    assert!(after_a.is_empty(), "old user mapping must be removed");
-    assert_eq!(after_b.len(), 1);
+    for (frame, reason) in [
+        (
+            signin_frame("different-socket", "bob"),
+            "Signin authentication failed",
+        ),
+        (signin_with_data(&socket_id, "{"), "Invalid user_data JSON"),
+        (
+            signin_with_data(&socket_id, "{}"),
+            "user_data must contain id",
+        ),
+    ] {
+        ws.send(Message::text(frame)).await.unwrap();
+        let msg = recv_json(&mut ws).await;
+        assert_eq!(msg["event"], "pusher:error");
+        let data: Value = serde_json::from_str(msg["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data, json!({"message": reason, "code": 4009}));
+    }
+
+    let adapter = &srv.state.adapter;
+    assert!(adapter.get_sockets_for_user(APP_ID, "bob").await.is_empty());
+    let active = adapter.get_sockets_for_user(APP_ID, "alice").await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].socket_id.as_ref(), socket_id);
 }
 
 async fn trigger(base: &str, body: &str) {
@@ -945,6 +935,6 @@ async fn private_api_serves_signed_requests_and_shares_websocket_state() -> anyh
     trigger(&http, body).await;
     assert_eq!(recv_json(&mut ws).await["data"], "message");
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
     Ok(())
 }

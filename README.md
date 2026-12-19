@@ -2,7 +2,7 @@
 
 **RushSocket** is a self-hosted WebSocket server written in Rust. Connect Pusher Channels protocol v7 clients, publish events through a signed HTTP API, and add Redis when you need multiple nodes.
 
-[**Download v1.2.3**](https://github.com/rushsocket/rushsocket/releases/tag/v1.2.3) · [Release notes](CHANGELOG.md) · [Run locally](#run-locally) · [Separate the HTTP API](#private-http-api)
+[**Download v1.3.0**](https://github.com/rushsocket/rushsocket/releases/tag/v1.3.0) · [Release notes](CHANGELOG.md) · [Run locally](#run-locally) · [Separate the HTTP API](#private-http-api)
 
 [![Website](https://img.shields.io/badge/website-rushsocket.xyz-00ff41)](https://rushsocket.xyz)
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
@@ -17,7 +17,7 @@
 With a current stable Rust toolchain, build and start the release from source on Linux or macOS. Skip the first two commands if you already have the repository open.
 
 ```bash
-git clone --branch v1.2.3 --depth 1 https://github.com/rushsocket/rushsocket.git
+git clone --branch v1.3.0 --depth 1 https://github.com/rushsocket/rushsocket.git
 cd rushsocket
 cargo run --locked --release
 ```
@@ -31,7 +31,17 @@ curl -fsS http://127.0.0.1:9100/stats && echo
 
 Expect `OK` from readiness. Try [sending an event](#send-your-first-event) with the built-in development app. For production, use a configuration file with unique credentials.
 
-## Upgrading to v1.2.3
+## Upgrading to v1.3.0
+
+If you run the v1.2.3 server, keep your existing TOML configuration, ports and TLS settings. The optional `api_listen` setting still controls whether REST uses a separate listener. Check the installed version with `rushsocket --version`.
+
+- **Cache channels** now clear the previous event on publish when `cache_ttl = 0`. Connected clients still receive the live event. A later subscription gets `pusher:cache_miss`.
+- **Presence subscriptions** report status `503` in `pusher:subscription_error` if Redis cannot process the join. A full channel returns `403`.
+- **Rust library users** who implement `Adapter::try_add_presence_member` must return `adapter::PresenceError` on failure. `Namespace::channels` now holds `Arc` snapshots. Use `add_to_channel` and `remove_from_channel` to change membership.
+
+### Upgrading from v1.2.2 or earlier
+
+Review the REST changes introduced in v1.2.3 before switching the server binary.
 
 | Change | What to check |
 |---|---|
@@ -62,13 +72,13 @@ Expect `OK` from readiness. Try [sending an event](#send-your-first-event) with 
 
 ### Linux binaries and installer
 
-The [v1.2.3 release](https://github.com/rushsocket/rushsocket/releases/tag/v1.2.3) provides Linux archives for [x86_64](https://github.com/rushsocket/rushsocket/releases/download/v1.2.3/rushsocket-linux-x86_64.tar.gz) and [ARM64](https://github.com/rushsocket/rushsocket/releases/download/v1.2.3/rushsocket-linux-aarch64.tar.gz), each with a SHA-256 checksum.
+The [v1.3.0 release](https://github.com/rushsocket/rushsocket/releases/tag/v1.3.0) provides Linux archives for [x86_64](https://github.com/rushsocket/rushsocket/releases/download/v1.3.0/rushsocket-linux-x86_64.tar.gz) and [ARM64](https://github.com/rushsocket/rushsocket/releases/download/v1.3.0/rushsocket-linux-aarch64.tar.gz), each with a SHA-256 checksum.
 
 On a Linux host with systemd, download and review the [installer](install.sh), then install the pinned release. The script uses Bash, curl, tar, sha256sum and OpenSSL.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rushsocket/rushsocket/v1.2.3/install.sh -o rushsocket-install.sh
-sudo bash rushsocket-install.sh v1.2.3
+curl -fsSL https://raw.githubusercontent.com/rushsocket/rushsocket/v1.3.0/install.sh -o rushsocket-install.sh
+sudo bash rushsocket-install.sh v1.3.0
 ```
 
 Omit the version argument to install the latest published release. The script verifies the archive checksum, installs `/usr/local/bin/rushsocket`, enables the systemd unit and restarts the service. It supports Linux `x86_64` and `aarch64` only.
@@ -81,6 +91,7 @@ On macOS or Linux, run the following from the repository root. Windows is unsupp
 
 ```bash
 cargo build --locked --release
+./target/release/rushsocket --version
 ./target/release/rushsocket --help
 ```
 
@@ -99,7 +110,7 @@ journalctl -u rushsocket -f
 To stop the service and remove the binary and unit, run the [uninstaller](uninstall.sh). It keeps `/etc/rushsocket` by default. Pass `--purge` only if you want to permanently delete that directory and its credentials.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rushsocket/rushsocket/v1.2.3/uninstall.sh -o rushsocket-uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/rushsocket/rushsocket/v1.3.0/uninstall.sh -o rushsocket-uninstall.sh
 sudo bash rushsocket-uninstall.sh
 ```
 
@@ -248,8 +259,8 @@ max_message_size_in_kb = 40
 
 | Option | Default | Description |
 |---|---|---|
-| `memory_threshold_percent` | `90.0` | Reject new connections at or above this system memory usage percentage on Linux. Sampled every two seconds. Set to `0` to disable. |
-| `cache_ttl` | `3600` | Cache channel TTL in seconds |
+| `memory_threshold_percent` | `90.0` | On Linux, reject new connections when RushSocket’s resident memory reaches this percentage of total system memory. Set to `0` to disable. |
+| `cache_ttl` | `3600` | Cache lifetime in seconds. With `0`, publishing clears the previous cached event and skips storing the new one. |
 
 #### 🔧 Per-App Options
 
@@ -284,13 +295,14 @@ max_message_size_in_kb = 40
 ## 💻 CLI Usage
 
 ```text
-Pusher Protocol v7 compatible WebSocket server
+A Pusher Protocol v7 compatible WebSocket server written in Rust
 
 Usage: rushsocket [OPTIONS]
 
 Options:
   -c, --config <CONFIG>  Path to config file
   -h, --help             Print help
+  -V, --version          Print version
 ```
 
 ```bash
@@ -586,7 +598,7 @@ The configured `prefix` namespaces both keys and Pub/Sub channels.
 
 **Event publishing.** A Redis publish failure returns HTTP 503. Local recipients or earlier items in a batch may already have received the event. Use an application event ID for deduplication when retrying.
 
-**Global presence.** Redis merges live node rosters and checks the channel member limit atomically. Multiple sockets belonging to one user occupy one member slot. A Redis restart triggers restoration from connected clients on each node. Lease expiry cleans up crash state without generating a member-removed webhook.
+**Global presence.** Redis merges live node rosters and checks the channel member limit atomically. Multiple sockets belonging to one user occupy one member slot. When a join fails, the WebSocket `pusher:subscription_error` payload reports status `403` for a full channel or `503` if Redis cannot process the join. A Redis restart triggers restoration from connected clients on each node. Lease expiry cleans up crash state without generating a member-removed webhook.
 
 **User termination.** The HTTP endpoint returns 503 when the cluster cannot confirm the request. A successful request means the live target nodes have marked the user’s existing connections for closure. Callers can retry an incomplete request. A node that loses its revocation subscription closes its signed-in connections. Those clients must reconnect and sign in again.
 
@@ -598,7 +610,7 @@ The last node to see all subscribers leave checks the count with every peer. A t
 
 ### ⚙️ Redis Adapter Behavior
 
-- **Discovery and recovery.** The node announces itself, discovers peers and refreshes its state before reporting readiness. It repeats discovery and state restoration on reconnect. With the default request timeout, startup waits up to ten seconds for readiness.
+- **Discovery and recovery.** The node announces itself, waits for each expected peer to acknowledge discovery and refreshes its state before reporting readiness. It repeats discovery and state restoration on reconnect. With the default request timeout, startup waits up to ten seconds for readiness.
 - **Peer liveness.** Nodes send a Pub/Sub heartbeat every 30 seconds. A subscriber reconnects after 45 seconds of silence. Peers age out of the registry after 60 seconds.
 - **Connection quotas.** Redis enforces `max_connections` across nodes. If the quota operation fails, unlimited apps can still admit clients. Apps with a finite limit reject the connection with code `4009`. Exceeding a known quota returns `4004`.
 - **Traffic separation.** Redis uses separate connections for event broadcasts and peer requests. Both the local and Redis adapters apply REST and client event rate limits on each node.
@@ -607,7 +619,7 @@ The last node to see all subscribers leave checks the count with every peer. A t
 
 ## 🔒 TLS / SSL
 
-To terminate TLS in RushSocket, set `[ssl]` in your TOML file to the paths of the PEM certificate chain and private key.
+RushSocket can serve TLS directly with Rustls. A reverse proxy is optional. Set `[ssl]` in your TOML file to the paths of the PEM certificate chain and private key.
 
 ```toml
 [ssl]
@@ -616,7 +628,7 @@ cert_path = "/etc/letsencrypt/live/yourdomain.com/fullchain.pem"
 key_path = "/etc/letsencrypt/live/yourdomain.com/privkey.pem"
 ```
 
-Use `wss://` for WebSocket connections and `https://` for REST and readiness checks. Both the main and private listeners use this certificate. Connect using a hostname covered by it and restart RushSocket after renewal. The metrics listener remains plain HTTP.
+Use `wss://` for WebSocket connections and `https://` for REST and readiness checks. They share the main port by default. If you set [`api_listen`](#private-http-api), both listeners use this certificate. Connect using a hostname covered by it and restart RushSocket after renewal. The metrics listener remains plain HTTP.
 
 ---
 
@@ -683,7 +695,7 @@ The local adapter stores app and channel state in process memory. It reserves co
 
 Multi-channel REST requests encode the data string once. Each channel gets its own event frame, shared across local recipients through reference-counted bytes. The server snapshots recipients before enqueueing. When a socket's 512-message outbound queue fills, the server closes that slow connection.
 
-On Linux, the server checks cached system memory usage during admission. A background sampler updates it every two seconds, including when the metrics listener is disabled.
+On Linux, a background sampler divides the process’s resident memory (`VmRSS`) by total system memory (`MemTotal`). It updates the admission check every two seconds, even when the metrics listener is disabled.
 
 ---
 
@@ -697,13 +709,13 @@ src/
 │   ├── namespace.rs #   Per-app state (sockets, channels, presence)
 │   └── redis/       #   Multi-node Redis adapter
 │       ├── mod.rs   #     Redis adapter (presence rosters, stats heartbeats, occupancy)
-│       ├── lua.rs       # Connection quota script
+│       ├── lua.rs       # Connection quota and occupancy scripts
 │       ├── presence.lua # Atomic membership and distinct user counts
 │       ├── presence.rs  # Presence leases and snapshots
 │       ├── pubsub.rs    # Pub/sub, heartbeats, peer discovery
 │       └── request_response.rs # Cross-node RPC types
 ├── app/             # 📱 App management and lookup
-├── auth/            # 🔑 HMAC-SHA256 channel and signin authentication
+├── auth/            # 🔑 HTTP, channel and sign-in signatures
 ├── cache/           # 💾 Cache drivers (memory + Redis)
 ├── config/          # ⚙️ Configuration loading and defaults
 ├── http/            # 🌐 Pusher HTTP REST API
@@ -724,7 +736,7 @@ src/
 │   └── events/      #   Event handlers (subscribe, unsubscribe, signin, client events, ping/pong)
 ├── server.rs        # 🚀 Server orchestration, startup, sd-notify, stats computation
 ├── state.rs         # 🏗️ Shared application state
-├── util.rs          # 🧠 Memory usage sampling (Linux /proc; macOS no-op)
+├── util.rs          # 🧠 Process and system statistics from Linux /proc
 ├── lib.rs           # 📦 Module exports
 └── main.rs          # 🏁 CLI entry point
 ```
@@ -746,13 +758,21 @@ src/
 Run the checks below from the repository root. Provide a disposable local Redis instance to exercise the live Redis tests. The recovery test starts a separate temporary instance when `redis-server` is on your path.
 
 ```bash
-cargo fmt --all --check
+cargo fmt --all -- --check
+cargo check --locked --all-targets --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 REDIS_URL=redis://127.0.0.1:6379 cargo test --locked
 cargo test --locked --release --test tls
 ```
 
-The [GitHub Actions workflow](.github/workflows/release.yml) runs tests and a dependency audit on pushes to `main` and version tags, on pull requests and on manual runs. Pushing a `v*` tag also builds both Linux archives and publishes them with checksums.
+To run the two 5,000-connection simulations, use a disposable Redis instance and a host with enough file descriptors for both ends of the WebSocket connections.
+
+```bash
+REDIS_URL=redis://127.0.0.1:6379 cargo test --locked --release --test sim -- --ignored --test-threads=1
+```
+
+The [GitHub Actions workflow](.github/workflows/release.yml) runs tests and a dependency audit on pushes to `main` and version tags, on pull requests and on manual runs. Pushing a `v*` tag also builds both Linux archives and their checksums. If a draft release already exists for that tag, the maintainer can verify and upload the build artifacts before publishing it. Otherwise, Actions publishes the release automatically.
 
 ---
 

@@ -66,48 +66,56 @@ pub const PONG_JSON: &str = r#"{"event":"pusher:pong"}"#;
 pub const PING_JSON: &str = r#"{"event":"pusher:ping"}"#;
 
 impl ServerMessage {
-    /// Connection established response (data is double-serialized JSON string).
-    pub fn connection_established(socket_id: &str, activity_timeout: u32) -> Self {
-        let inner = serde_json::json!({
-            "socket_id": socket_id,
-            "activity_timeout": activity_timeout,
-        });
-        ServerMessage {
-            event: "pusher:connection_established".to_string(),
-            data: Some(serde_json::Value::String(inner.to_string())),
-            channel: None,
+    /// Pusher control events carry a JSON string inside the outer JSON frame.
+    fn encoded(event: &str, channel: Option<&str>, data: impl Serialize) -> Self {
+        Self {
+            event: event.to_owned(),
+            data: Some(Value::String(
+                serde_json::to_string(&data).expect("JSON control event"),
+            )),
+            channel: channel.map(str::to_owned),
             user_id: None,
         }
     }
 
-    /// Per-channel subscribe failure. Official v7 does not define this server frame;
-    /// soketi-shaped `pusher:subscription_error` with double-encoded `{type,error,status}`.
+    pub fn connection_established(socket_id: &str, activity_timeout: u32) -> Self {
+        #[derive(Serialize)]
+        struct Established<'a> {
+            activity_timeout: u32,
+            socket_id: &'a str,
+        }
+        Self::encoded(
+            "pusher:connection_established",
+            None,
+            Established {
+                activity_timeout,
+                socket_id,
+            },
+        )
+    }
+
+    /// Per-channel subscribe failure with double-encoded `{type,error,status}`.
     pub fn subscription_error(channel: &str, message: &str, status: u16) -> Self {
         let error_type = if status == 401 { "AuthError" } else { "Error" };
-        let inner = serde_json::json!({
-            "type": error_type,
-            "error": message,
-            "status": status,
-        });
-        ServerMessage {
-            event: "pusher:subscription_error".to_string(),
-            data: Some(serde_json::Value::String(inner.to_string())),
-            channel: Some(channel.to_string()),
-            user_id: None,
-        }
+        Self::encoded(
+            "pusher:subscription_error",
+            Some(channel),
+            serde_json::json!({
+                "type": error_type,
+                "error": message,
+                "status": status,
+            }),
+        )
     }
 
     pub fn error(message: &str, code: Option<u16>) -> Self {
-        let mut data = serde_json::json!({ "message": message });
-        if let Some(c) = code {
-            data["code"] = serde_json::json!(c);
+        #[derive(Serialize)]
+        struct Error<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<u16>,
+            message: &'a str,
         }
-        ServerMessage {
-            event: "pusher:error".to_string(),
-            data: Some(serde_json::Value::String(data.to_string())),
-            channel: None,
-            user_id: None,
-        }
+        Self::encoded("pusher:error", None, Error { code, message })
     }
 
     pub fn subscription_succeeded(channel: &str) -> Self {
@@ -152,40 +160,34 @@ impl ServerMessage {
             presence: Presence<I, H>,
         }
 
-        let data = Data {
-            presence: Presence { ids, hash, count },
-        };
-        Self {
-            event: "pusher_internal:subscription_succeeded".to_string(),
-            data: Some(Value::String(
-                serde_json::to_string(&data).expect("JSON presence roster"),
-            )),
-            channel: Some(channel.to_string()),
-            user_id: None,
-        }
+        Self::encoded(
+            "pusher_internal:subscription_succeeded",
+            Some(channel),
+            Data {
+                presence: Presence { ids, hash, count },
+            },
+        )
     }
 
-    pub fn member_added(channel: &str, user_id: &str, user_info: &serde_json::Value) -> Self {
-        let inner = serde_json::json!({
-            "user_id": user_id,
-            "user_info": user_info,
-        });
-        ServerMessage {
-            event: "pusher_internal:member_added".to_string(),
-            data: Some(serde_json::Value::String(inner.to_string())),
-            channel: Some(channel.to_string()),
-            user_id: None,
+    pub fn member_added(channel: &str, user_id: &str, user_info: &Value) -> Self {
+        #[derive(Serialize)]
+        struct Member<'a> {
+            user_id: &'a str,
+            user_info: &'a Value,
         }
+        Self::encoded(
+            "pusher_internal:member_added",
+            Some(channel),
+            Member { user_id, user_info },
+        )
     }
 
     pub fn member_removed(channel: &str, user_id: &str) -> Self {
-        let inner = serde_json::json!({ "user_id": user_id });
-        ServerMessage {
-            event: "pusher_internal:member_removed".to_string(),
-            data: Some(serde_json::Value::String(inner.to_string())),
-            channel: Some(channel.to_string()),
-            user_id: None,
-        }
+        Self::encoded(
+            "pusher_internal:member_removed",
+            Some(channel),
+            serde_json::json!({ "user_id": user_id }),
+        )
     }
 
     pub fn channel_event(
@@ -212,13 +214,11 @@ impl ServerMessage {
     }
 
     pub fn signin_success(user_data: &str) -> Self {
-        let inner = serde_json::json!({ "user_data": user_data });
-        ServerMessage {
-            event: "pusher:signin_success".to_string(),
-            data: Some(serde_json::Value::String(inner.to_string())),
-            channel: None,
-            user_id: None,
-        }
+        Self::encoded(
+            "pusher:signin_success",
+            None,
+            serde_json::json!({ "user_data": user_data }),
+        )
     }
 
     pub fn to_json(&self) -> String {

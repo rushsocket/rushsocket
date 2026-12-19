@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub id: String,
     pub key: String,
@@ -11,13 +12,13 @@ pub struct AppConfig {
     pub client_event_mode: String,
     #[serde(default = "default_true")]
     pub enable_user_authentication: bool,
-    #[serde(default = "default_max_connections")]
+    #[serde(default = "unlimited")]
     pub max_connections: i64,
-    #[serde(default = "default_max_backend_events_per_sec")]
+    #[serde(default = "unlimited")]
     pub max_backend_events_per_sec: i64,
-    #[serde(default = "default_max_client_events_per_sec")]
+    #[serde(default = "unlimited")]
     pub max_client_events_per_sec: i64,
-    #[serde(default = "default_max_read_req_per_sec")]
+    #[serde(default = "unlimited")]
     pub max_read_req_per_sec: i64,
     #[serde(default = "default_max_presence_members_per_channel")]
     pub max_presence_members_per_channel: i64,
@@ -48,109 +49,81 @@ pub struct AppConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default = "Config::file_defaults", deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_host")]
     pub host: String,
-    #[serde(default = "default_port")]
     pub port: u16,
     /// When set, only this private listener serves HTTP API and health routes.
-    #[serde(default)]
     pub api_listen: Option<std::net::SocketAddr>,
     /// Exact browser origins permitted to read REST responses. Empty disables CORS.
-    #[serde(default)]
     pub api_cors_origins: Vec<String>,
     /// Failed REST authentications per TCP peer. Zero disables throttling.
-    #[serde(default = "default_max_http_auth_failures_per_minute")]
     pub max_http_auth_failures_per_minute: u32,
-    #[serde(default = "default_metrics_port")]
     pub metrics_port: u16,
-    #[serde(default = "default_true")]
     pub metrics_enabled: bool,
 
-    #[serde(default)]
     pub ssl: SslConfig,
 
-    #[serde(default = "default_activity_timeout")]
     pub activity_timeout: u64,
-    #[serde(default = "default_server_ping_interval")]
     pub server_ping_interval: u64,
-    #[serde(default = "default_server_pong_timeout")]
     pub server_pong_timeout: u64,
-    #[serde(default = "default_shutdown_grace_period")]
     pub shutdown_grace_period: u64,
 
-    #[serde(default)]
     pub apps: Vec<AppConfig>,
 
-    #[serde(default = "default_adapter")]
     pub adapter: String,
 
-    #[serde(default)]
     pub redis: RedisConfig,
 
-    #[serde(default = "default_mode")]
     pub mode: String,
 
-    #[serde(default = "default_debug")]
     pub debug: bool,
 
-    #[serde(default = "default_memory_threshold_percent")]
     pub memory_threshold_percent: f64,
 
-    #[serde(default = "default_cache_ttl")]
     pub cache_ttl: u64,
 
     /// Server-level ceiling for /events POST body size (KB).
-    #[serde(default = "default_max_http_event_body_kb")]
     pub max_http_event_body_kb: usize,
 
     /// Server-level ceiling for /batch_events POST body size (KB).
-    #[serde(default = "default_max_http_batch_body_kb")]
     pub max_http_batch_body_kb: usize,
 
     /// Max concurrent API requests (0 = unlimited). Health routes are never limited.
-    #[serde(default = "default_max_concurrent_http_requests")]
     pub max_concurrent_http_requests: usize,
 
     /// Seconds to wait for WS connections to drain after SIGTERM, before stopping HTTP.
-    #[serde(default = "default_shutdown_drain_period")]
     pub shutdown_drain_period: u64,
 
     /// Max |now - auth_timestamp| in seconds for REST HMAC (Pusher default 600).
-    #[serde(default = "default_auth_timestamp_grace_secs")]
     pub auth_timestamp_grace_secs: u64,
 
     /// Bind address for the metrics listener. Defaults to loopback.
-    #[serde(default = "default_metrics_host")]
     pub metrics_host: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SslConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub cert_path: Option<String>,
-    #[serde(default)]
     pub key_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RedisConfig {
-    #[serde(default = "default_redis_url")]
     pub url: String,
-    #[serde(default = "default_redis_prefix")]
     pub prefix: String,
-    #[serde(default = "default_redis_request_timeout")]
     pub request_timeout: u64,
 }
 
 impl Default for RedisConfig {
     fn default() -> Self {
         Self {
-            url: default_redis_url(),
-            prefix: default_redis_prefix(),
-            request_timeout: default_redis_request_timeout(),
+            url: "redis://127.0.0.1:6379".to_string(),
+            prefix: "rushsocket".to_string(),
+            request_timeout: 5000,
         }
     }
 }
@@ -158,31 +131,41 @@ impl Default for RedisConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            host: default_host(),
-            port: default_port(),
+            apps: vec![AppConfig::default()],
+            ..Self::file_defaults()
+        }
+    }
+}
+
+impl Config {
+    // Only the no-file development config gets a built-in app.
+    fn file_defaults() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 6001,
             api_listen: None,
             api_cors_origins: Vec::new(),
-            max_http_auth_failures_per_minute: default_max_http_auth_failures_per_minute(),
-            metrics_port: default_metrics_port(),
+            max_http_auth_failures_per_minute: 30,
+            metrics_port: 9100,
             metrics_enabled: true,
             ssl: SslConfig::default(),
-            activity_timeout: default_activity_timeout(),
-            server_ping_interval: default_server_ping_interval(),
-            server_pong_timeout: default_server_pong_timeout(),
-            shutdown_grace_period: default_shutdown_grace_period(),
-            apps: vec![AppConfig::default()],
-            adapter: default_adapter(),
+            activity_timeout: 120,
+            server_ping_interval: 60,
+            server_pong_timeout: 15,
+            shutdown_grace_period: 6,
+            apps: Vec::new(),
+            adapter: "local".to_string(),
             redis: RedisConfig::default(),
-            mode: default_mode(),
-            debug: default_debug(),
-            memory_threshold_percent: default_memory_threshold_percent(),
-            cache_ttl: default_cache_ttl(),
-            max_http_event_body_kb: default_max_http_event_body_kb(),
-            max_http_batch_body_kb: default_max_http_batch_body_kb(),
-            max_concurrent_http_requests: default_max_concurrent_http_requests(),
-            shutdown_drain_period: default_shutdown_drain_period(),
-            auth_timestamp_grace_secs: default_auth_timestamp_grace_secs(),
-            metrics_host: default_metrics_host(),
+            mode: "full".to_string(),
+            debug: false,
+            memory_threshold_percent: 90.0,
+            cache_ttl: 3600,
+            max_http_event_body_kb: 64,
+            max_http_batch_body_kb: 1280,
+            max_concurrent_http_requests: 256,
+            shutdown_drain_period: 10,
+            auth_timestamp_grace_secs: 600,
+            metrics_host: "127.0.0.1".to_string(),
         }
     }
 }
@@ -196,20 +179,20 @@ impl Default for AppConfig {
             enabled: true,
             client_event_mode: default_client_event_mode(),
             enable_user_authentication: true,
-            max_connections: -1,            // unlimited
-            max_backend_events_per_sec: -1, // unlimited
-            max_client_events_per_sec: -1,  // unlimited
-            max_read_req_per_sec: -1,       // unlimited
-            max_presence_members_per_channel: 200,
-            max_presence_member_size_in_kb: 2,
-            max_channel_name_length: 256,
-            max_event_channels_at_once: 200,
-            max_event_name_length: 256,
-            max_event_payload_in_kb: 32,
-            max_event_batch_size: 20,
+            max_connections: unlimited(),
+            max_backend_events_per_sec: unlimited(),
+            max_client_events_per_sec: unlimited(),
+            max_read_req_per_sec: unlimited(),
+            max_presence_members_per_channel: default_max_presence_members_per_channel(),
+            max_presence_member_size_in_kb: default_max_presence_member_size_in_kb(),
+            max_channel_name_length: default_max_channel_name_length(),
+            max_event_channels_at_once: default_max_event_channels_at_once(),
+            max_event_name_length: default_max_event_name_length(),
+            max_event_payload_in_kb: default_max_event_payload_in_kb(),
+            max_event_batch_size: default_max_event_batch_size(),
             enable_cache_channels: true,
             allowed_origins: vec![],
-            max_message_size_in_kb: 40,
+            max_message_size_in_kb: default_max_message_size_in_kb(),
             webhook_url: None,
             webhook_batch_ms: default_webhook_batch_ms(),
             enable_subscription_count_webhook: false,
@@ -226,67 +209,7 @@ fn default_max_message_size_in_kb() -> usize {
 fn default_true() -> bool {
     true
 }
-fn default_host() -> String {
-    "127.0.0.1".to_string()
-}
-fn default_metrics_host() -> String {
-    "127.0.0.1".to_string()
-}
-fn default_auth_timestamp_grace_secs() -> u64 {
-    600
-}
-fn default_port() -> u16 {
-    6001
-}
-fn default_metrics_port() -> u16 {
-    9100
-}
-fn default_activity_timeout() -> u64 {
-    120
-}
-fn default_server_ping_interval() -> u64 {
-    60
-}
-fn default_server_pong_timeout() -> u64 {
-    15
-}
-fn default_shutdown_grace_period() -> u64 {
-    6
-}
-fn default_adapter() -> String {
-    "local".to_string()
-}
-fn default_redis_url() -> String {
-    "redis://127.0.0.1:6379".to_string()
-}
-fn default_redis_prefix() -> String {
-    "rushsocket".to_string()
-}
-fn default_redis_request_timeout() -> u64 {
-    5000
-}
-fn default_mode() -> String {
-    "full".to_string()
-}
-fn default_debug() -> bool {
-    false
-}
-fn default_memory_threshold_percent() -> f64 {
-    90.0
-}
-fn default_cache_ttl() -> u64 {
-    3600
-}
-fn default_max_connections() -> i64 {
-    -1
-}
-fn default_max_backend_events_per_sec() -> i64 {
-    -1
-}
-fn default_max_client_events_per_sec() -> i64 {
-    -1
-}
-fn default_max_read_req_per_sec() -> i64 {
+fn unlimited() -> i64 {
     -1
 }
 fn default_max_presence_members_per_channel() -> i64 {
@@ -310,21 +233,6 @@ fn default_max_event_payload_in_kb() -> usize {
 fn default_max_event_batch_size() -> i64 {
     20
 }
-fn default_max_http_event_body_kb() -> usize {
-    64
-}
-fn default_max_http_batch_body_kb() -> usize {
-    1280
-}
-fn default_max_http_auth_failures_per_minute() -> u32 {
-    30
-}
-fn default_max_concurrent_http_requests() -> usize {
-    256
-}
-fn default_shutdown_drain_period() -> u64 {
-    10
-}
 fn default_webhook_batch_ms() -> u64 {
     1000
 }
@@ -334,134 +242,32 @@ pub fn limit_to_usize(v: i64) -> usize {
     if v < 0 { usize::MAX } else { v as usize }
 }
 
-const ROOT_KEYS: &[&str] = &[
-    "host",
-    "port",
-    "api_listen",
-    "api_cors_origins",
-    "max_http_auth_failures_per_minute",
-    "metrics_port",
-    "metrics_enabled",
-    "metrics_host",
-    "ssl",
-    "activity_timeout",
-    "server_ping_interval",
-    "server_pong_timeout",
-    "shutdown_grace_period",
-    "apps",
-    "adapter",
-    "redis",
-    "mode",
-    "debug",
-    "memory_threshold_percent",
-    "cache_ttl",
-    "max_http_event_body_kb",
-    "max_http_batch_body_kb",
-    "max_concurrent_http_requests",
-    "shutdown_drain_period",
-    "auth_timestamp_grace_secs",
-];
-
-const SSL_KEYS: &[&str] = &["enabled", "cert_path", "key_path"];
-const REDIS_KEYS: &[&str] = &["url", "prefix", "request_timeout"];
-const APP_KEYS: &[&str] = &[
-    "id",
-    "key",
-    "secret",
-    "enabled",
-    "client_event_mode",
-    "enable_user_authentication",
-    "max_connections",
-    "max_backend_events_per_sec",
-    "max_client_events_per_sec",
-    "max_read_req_per_sec",
-    "max_presence_members_per_channel",
-    "max_presence_member_size_in_kb",
-    "max_channel_name_length",
-    "max_event_channels_at_once",
-    "max_event_name_length",
-    "max_event_payload_in_kb",
-    "max_event_batch_size",
-    "enable_cache_channels",
-    "allowed_origins",
-    "max_message_size_in_kb",
-    "webhook_url",
-    "webhook_batch_ms",
-    "enable_subscription_count_webhook",
-];
-
-fn check_known(table: &toml::Table, known: &[&str], prefix: &str) -> Result<(), String> {
-    for k in table.keys() {
-        if !known.contains(&k.as_str()) {
-            let name = if prefix.is_empty() {
-                k.clone()
-            } else {
-                format!("{prefix}.{k}")
-            };
-            return Err(format!("unknown config key '{name}'"));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn reject_unknown_keys(root: &toml::Value) -> Result<(), String> {
-    let table = root
-        .as_table()
-        .ok_or_else(|| "config root must be a table".to_string())?;
-    check_known(table, ROOT_KEYS, "")?;
-    if let Some(ssl) = table.get("ssl") {
-        let t = ssl
-            .as_table()
-            .ok_or_else(|| "ssl must be a table".to_string())?;
-        check_known(t, SSL_KEYS, "ssl")?;
-    }
-    if let Some(redis) = table.get("redis") {
-        let t = redis
-            .as_table()
-            .ok_or_else(|| "redis must be a table".to_string())?;
-        check_known(t, REDIS_KEYS, "redis")?;
-    }
-    if let Some(apps) = table.get("apps") {
-        let arr = apps
-            .as_array()
-            .ok_or_else(|| "apps must be an array".to_string())?;
-        for (i, app) in arr.iter().enumerate() {
-            let t = app
-                .as_table()
-                .ok_or_else(|| format!("apps[{i}] must be a table"))?;
-            check_known(t, APP_KEYS, &format!("apps[{i}]"))?;
-        }
-    }
-    Ok(())
-}
-
-fn reject_unknown_file_keys(path: &str) -> Result<(), String> {
-    let mut candidates = vec![std::path::PathBuf::from(path)];
-    let p = std::path::Path::new(path);
-    if p.extension().is_none() {
-        let mut with_toml = p.to_path_buf();
-        with_toml.set_extension("toml");
-        candidates.push(with_toml);
-    }
-    for candidate in candidates {
-        if candidate.is_file() {
-            let text = std::fs::read_to_string(&candidate).map_err(|e| e.to_string())?;
-            let val: toml::Value =
-                toml::from_str(&text).map_err(|e: toml::de::Error| e.to_string())?;
-            return reject_unknown_keys(&val);
-        }
-    }
-    Ok(())
-}
-
 impl Config {
     pub fn load(path: &str) -> Result<Self, config::ConfigError> {
-        reject_unknown_file_keys(path).map_err(config::ConfigError::Message)?;
-        let builder =
-            config::Config::builder().add_source(config::File::with_name(path).required(true));
-        let cfg = builder.build()?;
-        let parsed: Config = cfg.try_deserialize()?;
-        parsed.validate().map_err(config::ConfigError::Message)?;
+        use config::{ConfigError, File, FileFormat, Source, Value, ValueKind};
+
+        // Serde can deserialize structs positionally from arrays. Require named
+        // TOML tables for credentials and settings, and let serde check the keys.
+        let root = File::new(path, FileFormat::Toml).collect()?;
+        for name in ["ssl", "redis"] {
+            if let Some(value) = root.get(name)
+                && !matches!(value.kind, ValueKind::Table(_))
+            {
+                return Err(ConfigError::Message(format!("{name} must be a table")));
+            }
+        }
+        if let Some(apps) = root.get("apps") {
+            let ValueKind::Array(entries) = &apps.kind else {
+                return Err(ConfigError::Message("apps must be an array".into()));
+            };
+            for (i, app) in entries.iter().enumerate() {
+                if !matches!(app.kind, ValueKind::Table(_)) {
+                    return Err(ConfigError::Message(format!("apps[{i}] must be a table")));
+                }
+            }
+        }
+        let parsed: Self = Value::new(None, ValueKind::Table(root)).try_deserialize()?;
+        parsed.validate().map_err(ConfigError::Message)?;
         Ok(parsed)
     }
 
@@ -525,6 +331,11 @@ impl Config {
                 ));
             }
         }
+        if self.apps.is_empty() {
+            return Err("config has no [[apps]] entries".into());
+        }
+        let mut ids = std::collections::HashSet::with_capacity(self.apps.len());
+        let mut keys = std::collections::HashSet::with_capacity(self.apps.len());
         for app in &self.apps {
             if app.secret.trim().is_empty() {
                 return Err("app secret must not be empty".into());
@@ -538,10 +349,9 @@ impl Config {
                     ));
                 }
             }
-        }
-        let mut ids = std::collections::HashSet::new();
-        let mut keys = std::collections::HashSet::new();
-        for app in &self.apps {
+            if app.webhook_batch_ms == 0 {
+                return Err(format!("webhook_batch_ms must be >= 1 for app {}", app.id));
+            }
             if !ids.insert(&app.id) {
                 return Err(format!("duplicate app id '{}'", app.id));
             }
@@ -549,22 +359,9 @@ impl Config {
                 return Err(format!("duplicate app key '{}'", app.key));
             }
         }
-        if self.apps.is_empty() {
-            return Err("config has no [[apps]] entries".into());
-        }
         if self.ssl.enabled
-            && (self
-                .ssl
-                .cert_path
-                .as_ref()
-                .map(|s| s.is_empty())
-                .unwrap_or(true)
-                || self
-                    .ssl
-                    .key_path
-                    .as_ref()
-                    .map(|s| s.is_empty())
-                    .unwrap_or(true))
+            && (self.ssl.cert_path.as_ref().is_none_or(String::is_empty)
+                || self.ssl.key_path.as_ref().is_none_or(String::is_empty))
         {
             return Err("ssl.enabled requires cert_path and key_path".into());
         }
@@ -573,11 +370,6 @@ impl Config {
                 "invalid metrics_host '{}': use an IP literal (e.g. 127.0.0.1), not a hostname",
                 self.metrics_host
             ));
-        }
-        for app in &self.apps {
-            if app.webhook_batch_ms < 1 {
-                return Err(format!("webhook_batch_ms must be >= 1 for app {}", app.id));
-            }
         }
         Ok(())
     }
@@ -634,10 +426,8 @@ mod tests {
 
     #[test]
     fn load_private_api_settings() {
-        use std::io::Write;
-        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
-        file.write_all(
-            br#"
+        let cfg = load_text(
+            r#"
 api_listen = "127.0.0.1:6002"
 api_cors_origins = ["https://example.org", "http://localhost:8000"]
 max_http_auth_failures_per_minute = 15
@@ -648,7 +438,6 @@ secret = "fixture-secret"
 "#,
         )
         .unwrap();
-        let cfg = Config::load(file.path().to_str().unwrap()).unwrap();
         assert_eq!(cfg.api_listen, Some("127.0.0.1:6002".parse().unwrap()));
         assert_eq!(cfg.api_cors_origins.len(), 2);
         assert_eq!(cfg.max_http_auth_failures_per_minute, 15);
@@ -742,43 +531,58 @@ secret = "fixture-secret"
         assert!(c.validate().is_ok());
     }
 
+    fn load_text(text: &str) -> Result<Config, config::ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("server.toml"), text).unwrap();
+        // Exercise the same extension search as --config server.
+        Config::load(dir.path().join("server").to_str().unwrap())
+    }
+
+    const APP: &str = "[[apps]]\nid = 'a'\nkey = 'k'\nsecret = 's'\n";
+
     #[test]
-    fn reject_unknown_keys_ssl_enable_typo() {
-        let val: toml::Value = toml::from_str(
-            "host = \"127.0.0.1\"\n[[apps]]\nid = \"a\"\nkey = \"k\"\nsecret = \"s\"\n[ssl]\nenable = true\n",
-        )
-        .unwrap();
-        let err = reject_unknown_keys(&val).unwrap_err();
-        assert!(err.contains("ssl.enable"), "{err}");
+    fn load_rejects_unknown_fields_at_every_level() {
+        for (prefix, suffix, typo) in [
+            ("porrt = 6001\n", "", "porrt"),
+            ("[ssl]\nenable = true\n", "", "enable"),
+            ("[redis]\npreffix = 'x'\n", "", "preffix"),
+            ("", "max_connection = 10\n", "max_connection"),
+        ] {
+            let err = load_text(&format!("{prefix}{APP}{suffix}")).unwrap_err();
+            assert!(err.to_string().contains(typo), "{err}");
+        }
     }
 
     #[test]
-    fn load_rejects_ssl_enable_typo() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "rushsocket-unknown-key-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(
-            &path,
-            r#"
-host = "127.0.0.1"
-[[apps]]
-id = "a"
-key = "k"
-secret = "s"
-[ssl]
-enable = true
-"#,
-        )
-        .unwrap();
-        let err = Config::load(path.to_str().unwrap());
-        let _ = std::fs::remove_file(&path);
-        assert!(err.is_err(), "ssl.enable typo must fail Config::load");
+    fn files_require_explicit_apps_and_named_fields() {
+        for invalid in [
+            "",
+            "apps = []",
+            "[[apps]]\nid = 'a'\nkey = 'k'",
+            "apps = [['a', 'k', 's']]",
+            "[apps]\nid = 'a'\nkey = 'k'\nsecret = 's'",
+        ] {
+            assert!(load_text(invalid).is_err(), "{invalid}");
+        }
+        for setting in ["ssl = [false]", "redis = ['redis://localhost']"] {
+            assert!(load_text(&format!("{setting}\n{APP}")).is_err());
+        }
+    }
+
+    #[test]
+    fn file_defaults_match_development_settings_except_credentials() {
+        let cfg = load_text(APP).unwrap();
+        let mut expected = Config::default();
+        expected.apps[0].id = "a".into();
+        expected.apps[0].key = "k".into();
+        expected.apps[0].secret = "s".into();
+        assert_eq!(
+            serde_json::to_value(cfg).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        for path in ["config/default.toml", "config/pusher-compat.toml"] {
+            Config::load(path).unwrap();
+        }
     }
 
     #[test]

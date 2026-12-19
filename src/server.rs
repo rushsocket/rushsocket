@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{info, warn};
 
+use crate::adapter::Adapter;
 use crate::adapter::local::LocalAdapter;
 use crate::adapter::redis::RedisAdapter;
 use crate::app::static_manager::StaticAppManager;
@@ -27,47 +28,27 @@ use crate::websocket;
 pub async fn build_app(config: Config) -> anyhow::Result<(Router, Arc<AppState>)> {
     config.validate().map_err(anyhow::Error::msg)?;
 
-    // Both ring and aws-lc-rs are linked. Select a default before building
-    // webhook clients or the TLS listener, preserving any caller-installed provider.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     let app_manager = Arc::new(StaticAppManager::new(config.apps.clone()));
 
-    let state = match config.adapter.as_str() {
-        "local" => {
-            info!("Using local adapter");
-            let metrics = Arc::new(crate::metrics::Metrics::new());
-            let adapter = Arc::new(LocalAdapter::new());
-            let cache: Arc<dyn CacheDriver> = Arc::new(MemoryCache::new());
-            info!("Using memory cache");
-            Arc::new(AppState::new_with_cache(
-                config,
-                app_manager,
-                adapter,
-                cache,
-                metrics,
-            ))
-        }
+    let metrics = Arc::new(crate::metrics::Metrics::new());
+    let (adapter, cache): (Arc<dyn Adapter>, Arc<dyn CacheDriver>) = match config.adapter.as_str() {
+        "local" => (Arc::new(LocalAdapter::new()), Arc::new(MemoryCache::new())),
         "redis" => {
-            info!("Using Redis adapter");
-            let metrics = Arc::new(crate::metrics::Metrics::new());
             let adapter = Arc::new(RedisAdapter::new(&config.redis, metrics.clone()).await?);
+            let cache = RedisCache::new(&config.redis.url, &config.redis.prefix)?;
             adapter.start_listening().await;
-            let cache: Arc<dyn CacheDriver> =
-                Arc::new(RedisCache::new(&config.redis.url, &config.redis.prefix)?);
-            info!("Using Redis cache");
-            Arc::new(AppState::new_with_cache(
-                config,
-                app_manager,
-                adapter.clone(),
-                cache,
-                metrics,
-            ))
+            (adapter, Arc::new(cache))
         }
-        other => {
-            anyhow::bail!("unknown adapter '{other}'; expected local or redis");
-        }
+        other => anyhow::bail!("unknown adapter '{other}'; expected local or redis"),
     };
+    info!(adapter = %config.adapter, "Initialized adapter and cache");
+    let state = Arc::new(AppState::new_with_cache(
+        config,
+        app_manager,
+        adapter,
+        cache,
+        metrics,
+    ));
 
     // In split mode the public listener has no REST or health routes.
     let ws_route = Router::new()
@@ -116,7 +97,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let listener = listener.into_std()?;
-    let (app, state) = build_app(config.clone()).await?;
+    let (app, state) = build_app(config).await?;
+    let config = &state.config;
 
     let api_listener = if let Some(api_addr) = config.api_listen {
         Some(TcpListener::bind(api_addr).await?.into_std()?)
@@ -129,18 +111,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
 
     // Metrics server (separate port, always plain HTTP)
-    let metrics_state = state.clone();
-    let metrics_enabled = config.metrics_enabled;
-    let metrics_port = config.metrics_port;
-    let metrics_host: IpAddr = config.metrics_host.parse().map_err(|e| {
-        anyhow::anyhow!(
-            "Invalid metrics_host '{}': {}. Use an IP literal (e.g. 127.0.0.1), not a hostname.",
-            config.metrics_host,
-            e
-        )
-    })?;
-
-    if metrics_enabled {
+    if config.metrics_enabled {
         // Spawn background task to compute stats every 2 seconds
         let stats_state = state.clone();
         tasks.spawn(async move {
@@ -158,9 +129,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         let metrics_router = Router::new()
             .route("/stats", get(stats_handler))
             .route("/health", get(health_handler))
-            .with_state(metrics_state);
+            .with_state(state.clone());
 
-        let metrics_addr = SocketAddr::from((metrics_host, metrics_port));
+        let metrics_addr = SocketAddr::new(config.metrics_host.parse()?, config.metrics_port);
         let metrics_listener = TcpListener::bind(metrics_addr).await?;
         info!("Stats server listening on {}", metrics_addr);
 
@@ -169,11 +140,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 .await
                 .unwrap_or_else(|e| warn!("Metrics server error: {}", e));
         });
-    }
-
-    // If memory threshold is configured but metrics are disabled, spawn a lightweight
-    // memory sampler so the admission check has fresh data.
-    if !metrics_enabled && config.memory_threshold_percent > 0.0 {
+    } else if cfg!(target_os = "linux") && config.memory_threshold_percent > 0.0 {
+        // Admission still needs a memory sample when the metrics server is off.
         let mem_state = state.clone();
         tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -322,50 +290,34 @@ async fn compute_stats(state: &Arc<AppState>) -> serde_json::Value {
 
     // Collect per-app live data from adapter
     let mut apps_detail = serde_json::Map::new();
-    let app_configs = &state.config.apps;
     let mut total_channels: usize = 0;
 
-    for app_cfg in app_configs {
+    for app_cfg in &state.config.apps {
         let app_id = &app_cfg.id;
-        let channels = state.adapter.get_local_channels(app_id).await;
-        let channel_count = channels.len();
+        let channel_count = state.adapter.get_local_channel_count(app_id).await;
         let connection_count = state.adapter.get_local_connection_count(app_id).await;
         total_channels += channel_count;
 
         // Per-app metrics from atomic counters
-        let app_metrics = state
+        let mut app = state
             .metrics
             .per_app
             .get(app_id)
             .map(|m| m.to_json())
             .unwrap_or_else(|| serde_json::json!({}));
-
-        let mut app_obj = match app_metrics {
-            serde_json::Value::Object(m) => m,
-            _ => serde_json::Map::new(),
-        };
-        app_obj.insert("channels".to_string(), serde_json::json!(channel_count));
-        app_obj.insert(
-            "live_connections".to_string(),
-            serde_json::json!(connection_count),
-        );
-
-        apps_detail.insert(app_id.clone(), serde_json::Value::Object(app_obj));
+        app["channels"] = channel_count.into();
+        app["live_connections"] = connection_count.into();
+        apps_detail.insert(app_id.clone(), app);
     }
 
     // Process + system info + memory % (blocking /proc reads offloaded from async runtime)
-    let (process, system, memory_pct) = tokio::task::spawn_blocking(|| {
-        (
-            read_process_info(),
-            read_system_info(),
-            crate::util::memory_usage_percent(),
-        )
-    })
-    .await
-    .unwrap_or_else(|_| (serde_json::json!({}), serde_json::json!({}), None));
-
-    // Update cached memory usage for admission checks
-    if let Some(pct) = memory_pct {
+    let (process, system) = tokio::task::spawn_blocking(crate::util::system_stats)
+        .await
+        .unwrap_or_else(|_| (serde_json::json!({}), serde_json::json!({})));
+    if let Some(pct) = crate::util::rss_percent(
+        process["memory_rss_bytes"].as_u64(),
+        system["memory_total_bytes"].as_u64(),
+    ) {
         state.set_memory_percent(pct);
     }
 
@@ -431,114 +383,6 @@ async fn health_handler() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({"status": "ok"}))
 }
 
-fn read_process_info() -> serde_json::Value {
-    let pid = std::process::id();
-
-    #[cfg(target_os = "linux")]
-    {
-        let mut info = serde_json::json!({
-            "pid": pid,
-        });
-
-        // Memory from /proc/self/status
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            let map = info.as_object_mut().unwrap();
-            for line in status.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                match parts[0] {
-                    "VmRSS:" => {
-                        if let Ok(kb) = parts[1].parse::<u64>() {
-                            map.insert(
-                                "memory_rss_bytes".to_string(),
-                                serde_json::json!(kb * 1024),
-                            );
-                        }
-                    }
-                    "VmSize:" => {
-                        if let Ok(kb) = parts[1].parse::<u64>() {
-                            map.insert(
-                                "memory_virtual_bytes".to_string(),
-                                serde_json::json!(kb * 1024),
-                            );
-                        }
-                    }
-                    "VmPeak:" => {
-                        if let Ok(kb) = parts[1].parse::<u64>() {
-                            map.insert(
-                                "memory_peak_bytes".to_string(),
-                                serde_json::json!(kb * 1024),
-                            );
-                        }
-                    }
-                    "Threads:" => {
-                        if let Ok(n) = parts[1].parse::<u64>() {
-                            map.insert("threads".to_string(), serde_json::json!(n));
-                        }
-                    }
-                    "voluntary_ctxt_switches:" => {
-                        if let Ok(n) = parts[1].parse::<u64>() {
-                            map.insert("voluntary_ctx_switches".to_string(), serde_json::json!(n));
-                        }
-                    }
-                    "nonvoluntary_ctxt_switches:" => {
-                        if let Ok(n) = parts[1].parse::<u64>() {
-                            map.insert(
-                                "nonvoluntary_ctx_switches".to_string(),
-                                serde_json::json!(n),
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // CPU time from /proc/self/stat
-        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
-            // Fields: pid (comm) state ppid ... utime(14) stime(15) ...
-            // Find closing ')' to skip comm field, then split remaining
-            if let Some(close_paren) = stat.rfind(')') {
-                let rest = &stat[close_paren + 2..]; // skip ") "
-                let fields: Vec<&str> = rest.split_whitespace().collect();
-                // utime is field index 11 (0-indexed from after state), stime is 12
-                // state=0, ppid=1, pgrp=2, session=3, tty_nr=4, tpgid=5, flags=6,
-                // minflt=7, cminflt=8, majflt=9, cmajflt=10, utime=11, stime=12
-                let ticks_per_sec = 100u64; // sysconf(_SC_CLK_TCK), almost always 100
-                let map = info.as_object_mut().unwrap();
-                if fields.len() > 12 {
-                    if let (Ok(utime), Ok(stime)) =
-                        (fields[11].parse::<u64>(), fields[12].parse::<u64>())
-                    {
-                        let cpu_user_ms = (utime * 1000) / ticks_per_sec;
-                        let cpu_system_ms = (stime * 1000) / ticks_per_sec;
-                        map.insert("cpu_user_ms".to_string(), serde_json::json!(cpu_user_ms));
-                        map.insert(
-                            "cpu_system_ms".to_string(),
-                            serde_json::json!(cpu_system_ms),
-                        );
-                        map.insert(
-                            "cpu_total_ms".to_string(),
-                            serde_json::json!(cpu_user_ms + cpu_system_ms),
-                        );
-                    }
-                }
-                // Open file descriptors: count /proc/self/fd entries
-                if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
-                    map.insert("open_fds".to_string(), serde_json::json!(fds.count()));
-                }
-            }
-        }
-
-        info
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    serde_json::json!({ "pid": pid })
-}
-
 pub(crate) fn ready_wait_cap_ms(request_timeout_ms: u64) -> u64 {
     std::cmp::max(
         request_timeout_ms.saturating_mul(2),
@@ -585,84 +429,32 @@ fn notify_stopping() {
 #[cfg(not(target_os = "linux"))]
 fn notify_stopping() {}
 
-fn read_system_info() -> serde_json::Value {
-    #[cfg(target_os = "linux")]
-    {
-        let mut info = serde_json::Map::new();
-
-        // CPU count
-        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
-            let cores = cpuinfo
-                .lines()
-                .filter(|l| l.starts_with("processor"))
-                .count();
-            info.insert("cpu_cores".to_string(), serde_json::json!(cores));
-        }
-
-        // Load average from /proc/loadavg
-        if let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") {
-            let parts: Vec<&str> = loadavg.split_whitespace().collect();
-            if parts.len() >= 3 {
-                if let (Ok(l1), Ok(l5), Ok(l15)) = (
-                    parts[0].parse::<f64>(),
-                    parts[1].parse::<f64>(),
-                    parts[2].parse::<f64>(),
-                ) {
-                    info.insert("load_avg_1m".to_string(), serde_json::json!(l1));
-                    info.insert("load_avg_5m".to_string(), serde_json::json!(l5));
-                    info.insert("load_avg_15m".to_string(), serde_json::json!(l15));
-                }
-            }
-        }
-
-        // Total/available memory from /proc/meminfo
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                match parts[0] {
-                    "MemTotal:" => {
-                        if let Ok(kb) = parts[1].parse::<u64>() {
-                            info.insert(
-                                "memory_total_bytes".to_string(),
-                                serde_json::json!(kb * 1024),
-                            );
-                        }
-                    }
-                    "MemAvailable:" => {
-                        if let Ok(kb) = parts[1].parse::<u64>() {
-                            info.insert(
-                                "memory_available_bytes".to_string(),
-                                serde_json::json!(kb * 1024),
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // System uptime from /proc/uptime
-        if let Ok(uptime) = std::fs::read_to_string("/proc/uptime") {
-            if let Some(secs_str) = uptime.split_whitespace().next() {
-                if let Ok(secs) = secs_str.parse::<f64>() {
-                    info.insert("uptime_seconds".to_string(), serde_json::json!(secs as u64));
-                }
-            }
-        }
-
-        serde_json::Value::Object(info)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    serde_json::json!({})
-}
-
 #[cfg(test)]
 mod tests {
     use super::ready_wait_cap_ms;
+
+    #[tokio::test]
+    async fn stats_count_distinct_local_channels_and_remove_vacated_ones() {
+        use crate::websocket::connection::WsConnection;
+        let (_, state) = super::build_app(super::Config::default()).await.unwrap();
+        let id = &state.config.apps[0].id;
+        let app = state.app_manager.find_by_id(id).unwrap();
+        for sid in ["1.1", "2.2"] {
+            let socket =
+                WsConnection::new(sid.into(), app.clone(), tokio::sync::mpsc::channel(1).0);
+            state.adapter.add_socket(id, socket.into()).await;
+            state.adapter.add_to_channel(id, sid, "shared").await;
+        }
+        state.adapter.add_to_channel(id, "1.1", "unique").await;
+        for (socket, expected) in [(None, 2), (Some("1.1"), 1), (Some("2.2"), 0)] {
+            if let Some(socket) = socket {
+                state.adapter.remove_socket(id, socket).await;
+            }
+            let snapshot = super::compute_stats(&state).await;
+            assert_eq!(snapshot["channels"]["total"], expected);
+            assert_eq!(snapshot["apps"][id]["channels"], expected);
+        }
+    }
 
     #[tokio::test]
     async fn build_app_validates_before_constructing_the_router() {

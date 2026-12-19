@@ -52,6 +52,10 @@ impl WsConnection {
         self.send_raw(Bytes::from(msg.to_json()))
     }
 
+    pub(crate) fn send_error(&self, code: u16, message: &str) {
+        self.send(&ServerMessage::error(message, Some(code)));
+    }
+
     pub fn send_raw(&self, json: Bytes) -> bool {
         self.send_raw_on(json, None)
     }
@@ -126,6 +130,10 @@ impl WsConnection {
 
     pub fn get_channels(&self) -> HashSet<String> {
         self.subscribed_channels.lock().clone()
+    }
+
+    pub(crate) fn take_channels(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.subscribed_channels.lock())
     }
 
     pub fn set_presence(&self, channel: String, user_id: String, user_info: serde_json::Value) {

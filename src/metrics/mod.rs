@@ -2,6 +2,7 @@ use dashmap::DashMap;
 use serde_json::json;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+#[derive(Default)]
 pub struct Metrics {
     pub connected: AtomicI64,
     pub total_connections: AtomicU64,
@@ -22,6 +23,7 @@ pub struct Metrics {
     pub per_app: DashMap<String, AppMetrics>,
 }
 
+#[derive(Default)]
 pub struct AppMetrics {
     pub connected: AtomicI64,
     pub total_connections: AtomicU64,
@@ -32,13 +34,7 @@ pub struct AppMetrics {
 
 impl AppMetrics {
     pub fn new() -> Self {
-        Self {
-            connected: AtomicI64::new(0),
-            total_connections: AtomicU64::new(0),
-            total_disconnections: AtomicU64::new(0),
-            ws_messages_received: AtomicU64::new(0),
-            ws_messages_sent: AtomicU64::new(0),
-        }
+        Self::default()
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -52,42 +48,11 @@ impl AppMetrics {
     }
 }
 
-impl Default for AppMetrics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Metrics {
     pub fn new() -> Self {
-        Self {
-            connected: AtomicI64::new(0),
-            total_connections: AtomicU64::new(0),
-            total_disconnections: AtomicU64::new(0),
-            ws_messages_received: AtomicU64::new(0),
-            ws_messages_sent: AtomicU64::new(0),
-            ws_bytes_received: AtomicU64::new(0),
-            ws_bytes_sent: AtomicU64::new(0),
-            http_calls: AtomicU64::new(0),
-            http_auth_failures: AtomicU64::new(0),
-            http_auth_throttled: AtomicU64::new(0),
-            http_bytes_received: AtomicU64::new(0),
-            http_bytes_sent: AtomicU64::new(0),
-            pubsub_broadcast_dropped: AtomicU64::new(0),
-            webhook_events_dropped: AtomicU64::new(0),
-            vacate_rpc_incomplete: AtomicU64::new(0),
-            per_app: DashMap::new(),
-        }
+        Self::default()
     }
-}
 
-impl Default for Metrics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Metrics {
     pub fn on_connect(&self, app_id: &str) {
         self.connected.fetch_add(1, Ordering::Relaxed);
         self.total_connections.fetch_add(1, Ordering::Relaxed);

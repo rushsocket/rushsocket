@@ -39,6 +39,11 @@ impl AppState {
         cache: Arc<dyn CacheDriver>,
         metrics: Arc<Metrics>,
     ) -> Self {
+        // Reqwest and the listener share the provider. Embedded callers may
+        // have installed one already, including before constructing state directly.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
         let (cached_stats_tx, cached_stats) = watch::channel(serde_json::json!({}));
 
         // Initialize webhook senders for apps that have webhook_url configured

@@ -6,20 +6,21 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use serde_json::Value;
 
+use super::{Admit, PresenceError};
 use crate::websocket::connection::WsConnection;
 
+type ChannelMembers = HashMap<Arc<str>, Arc<WsConnection>>;
 type PresenceMembers = HashMap<String, (Value, HashSet<String>)>;
 
 /// A namespace holds per-app state: all sockets, channel memberships, and presence data.
+#[derive(Default)]
 pub struct Namespace {
     /// socket_id -> connection
     pub sockets: DashMap<Arc<str>, Arc<WsConnection>>,
     /// Atomic connection counter for race-free admission control.
     connection_count: AtomicUsize,
     /// channel -> (socket_id -> connection)
-    pub channels: DashMap<String, HashMap<Arc<str>, Arc<WsConnection>>>,
-    /// socket_id -> set of channels (reverse index for O(1) disconnect cleanup)
-    socket_channels: DashMap<Arc<str>, HashSet<String>>,
+    pub channels: DashMap<String, Arc<ChannelMembers>>,
     /// channel -> (user_id -> (user_info, set of socket_ids for this user))
     pub presence: DashMap<String, PresenceMembers>,
     /// user_id -> set of socket_ids (for user-level operations)
@@ -28,55 +29,37 @@ pub struct Namespace {
 
 impl Namespace {
     pub fn new() -> Self {
-        Self {
-            sockets: DashMap::new(),
-            connection_count: AtomicUsize::new(0),
-            channels: DashMap::new(),
-            socket_channels: DashMap::new(),
-            presence: DashMap::new(),
-            users: DashMap::new(),
-        }
+        Self::default()
     }
-}
 
-impl Default for Namespace {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Namespace {
     pub fn add_socket(&self, conn: Arc<WsConnection>) {
-        let sid = conn.socket_id.clone();
-        self.sockets.insert(sid, conn);
-        self.connection_count.fetch_add(1, Ordering::Relaxed);
+        self.admit_socket(conn, -1);
     }
 
-    /// Atomically reserve a connection slot and insert the socket.
-    /// Returns false (and does not insert) if the limit would be exceeded.
-    /// A negative limit means unlimited.
+    /// Reserve a slot for a unique socket ID. A negative limit means unlimited.
     pub fn try_add_socket(&self, conn: Arc<WsConnection>, limit: i64) -> bool {
+        self.admit_socket(conn, limit) == Admit::Ok
+    }
+
+    pub(super) fn admit_socket(&self, conn: Arc<WsConnection>, limit: i64) -> Admit {
+        use dashmap::mapref::entry::Entry;
+
+        let Entry::Vacant(slot) = self.sockets.entry(conn.socket_id.clone()) else {
+            return Admit::Unavailable;
+        };
         if limit < 0 {
-            self.add_socket(conn);
-            return true;
+            self.connection_count.fetch_add(1, Ordering::Relaxed);
+        } else if self
+            .connection_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit as usize).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Admit::OverQuota;
         }
-        let max = limit as usize;
-        // CAS loop: atomically reserve a slot
-        loop {
-            let current = self.connection_count.load(Ordering::Relaxed);
-            if current >= max {
-                return false;
-            }
-            if self
-                .connection_count
-                .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                let sid = conn.socket_id.clone();
-                self.sockets.insert(sid, conn);
-                return true;
-            }
-        }
+        slot.insert(conn);
+        Admit::Ok
     }
 
     pub fn all_sockets(&self) -> Vec<Arc<WsConnection>> {
@@ -84,18 +67,18 @@ impl Namespace {
     }
 
     pub fn remove_socket(&self, socket_id: &str) -> Vec<String> {
-        if self.sockets.remove(socket_id).is_some() {
-            self.connection_count.fetch_sub(1, Ordering::Relaxed);
-        }
         let mut vacated = Vec::new();
-
-        if let Some((_, channels)) = self.socket_channels.remove(socket_id) {
-            for ch in channels {
-                if self.remove_channel_member(socket_id, &ch) {
-                    vacated.push(ch);
+        // Keep this ID reserved until all its memberships have been removed.
+        self.sockets.remove_if(socket_id, |_, conn| {
+            let channels = conn.take_channels();
+            for channel in channels {
+                if self.remove_from_channel(socket_id, &channel) {
+                    vacated.push(channel);
                 }
             }
-        }
+            self.connection_count.fetch_sub(1, Ordering::Relaxed);
+            true
+        });
         vacated
     }
 
@@ -105,52 +88,45 @@ impl Namespace {
         let Some(conn) = self.sockets.get(socket_id) else {
             return false;
         };
-        let sid_arc = conn.socket_id.clone();
-        let conn_arc = conn.clone();
-        drop(conn);
-        let mut entry = self.channels.entry(channel.to_string()).or_default();
+        // Keep the socket registered until both membership indexes are updated.
+        // A concurrent disconnect then sees either the whole join or no join.
+        let mut entry = self
+            .channels
+            .get_mut(channel)
+            .unwrap_or_else(|| self.channels.entry(channel.to_owned()).or_default());
         let was_empty = entry.is_empty();
-        entry.insert(sid_arc.clone(), conn_arc);
-        self.socket_channels
-            .entry(sid_arc)
-            .or_default()
-            .insert(channel.to_string());
+        Arc::make_mut(&mut entry).insert(conn.socket_id.clone(), conn.clone());
+        conn.add_channel(channel.to_owned());
         was_empty
     }
 
-    fn remove_channel_member(&self, socket_id: &str, channel: &str) -> bool {
+    pub fn remove_from_channel(&self, socket_id: &str, channel: &str) -> bool {
         self.channels
             .remove_if_mut(channel, |_, sockets| {
-                sockets.remove(socket_id);
+                if let Some(conn) = Arc::make_mut(sockets).remove(socket_id) {
+                    conn.remove_channel(channel);
+                }
                 sockets.is_empty()
             })
             .is_some()
     }
 
-    pub fn remove_from_channel(&self, socket_id: &str, channel: &str) -> bool {
-        let vacated = self.remove_channel_member(socket_id, channel);
-        if let Some(mut chans) = self.socket_channels.get_mut(socket_id) {
-            chans.remove(channel);
-        }
-        vacated
-    }
-
     pub fn send_to_channel(&self, channel: &str, message: Bytes, excepting_id: Option<&str>) {
-        // Snapshot the recipients so enqueueing never holds the channel lock.
-        let Some(members) = self.channels.get(channel) else {
+        // A send owns one snapshot. Only a concurrent membership change needs
+        // to copy the map. No channel or socket lock is held during delivery.
+        let Some(members) = self.channels.get(channel).map(|entry| entry.clone()) else {
             return;
         };
-        let mut recipients = Vec::with_capacity(members.len());
-        for (sid, conn) in members.iter() {
-            if Some(sid.as_ref()) != excepting_id {
-                recipients.push(Arc::clone(conn));
-            }
-        }
-        drop(members);
-
-        for conn in recipients {
+        let mut recipients = members
+            .iter()
+            .filter(|(id, _)| Some(id.as_ref()) != excepting_id);
+        let Some((_, first)) = recipients.next() else {
+            return;
+        };
+        for (_, conn) in recipients {
             conn.send_raw_on(message.clone(), Some(channel));
         }
+        first.send_raw_on(message, Some(channel));
     }
 
     pub fn get_connection_count(&self) -> usize {
@@ -208,10 +184,8 @@ impl Namespace {
     }
 
     /// Atomically check the presence member limit, add a member, and return the current members.
-    /// Returns `Ok((is_new, members))` on success, `Err(())` if over limit.
     /// Existing users are always allowed (additional sockets for the same user).
     /// The members snapshot is taken while still holding the entry guard, avoiding a second lookup.
-    #[allow(clippy::result_unit_err)]
     pub fn try_add_presence_member(
         &self,
         channel: &str,
@@ -219,15 +193,15 @@ impl Namespace {
         user_id: &str,
         user_info: &Value,
         max_members: usize,
-    ) -> Result<(bool, HashMap<String, Value>), ()> {
+    ) -> Result<(bool, HashMap<String, Value>), PresenceError> {
         // A disabled room must not allocate a permanent empty roster on rejection.
         let mut members = if max_members == 0 {
-            self.presence.get_mut(channel).ok_or(())?
+            self.presence.get_mut(channel).ok_or(PresenceError::Full)?
         } else {
             self.presence.entry(channel.to_owned()).or_default()
         };
         if members.len() >= max_members && !members.contains_key(user_id) {
-            return Err(());
+            return Err(PresenceError::Full);
         }
         let is_new = Self::insert_presence_socket(&mut members, socket_id, user_id, user_info);
         Ok((is_new, Self::snapshot(&members)))
@@ -235,19 +209,16 @@ impl Namespace {
 
     pub fn remove_presence_member(&self, channel: &str, socket_id: &str, user_id: &str) -> bool {
         let mut user_gone = false;
-        if let Some(mut channel_presence) = self.presence.get_mut(channel) {
-            if let Some((_, sockets)) = channel_presence.get_mut(user_id) {
-                sockets.remove(socket_id);
-                if sockets.is_empty() {
-                    channel_presence.remove(user_id);
-                    user_gone = true;
-                }
+        self.presence.remove_if_mut(channel, |_, members| {
+            if let Some((_, sockets)) = members.get_mut(user_id)
+                && sockets.remove(socket_id)
+                && sockets.is_empty()
+            {
+                members.remove(user_id);
+                user_gone = true;
             }
-            if channel_presence.is_empty() {
-                drop(channel_presence);
-                self.presence.remove_if(channel, |_, m| m.is_empty());
-            }
-        }
+            members.is_empty()
+        });
         user_gone
     }
 
@@ -263,13 +234,10 @@ impl Namespace {
     }
 
     pub fn remove_user(&self, user_id: &str, socket_id: &str) {
-        if let Some(mut sockets) = self.users.get_mut(user_id) {
+        self.users.remove_if_mut(user_id, |_, sockets| {
             sockets.remove(socket_id);
-            if sockets.is_empty() {
-                drop(sockets);
-                self.users.remove_if(user_id, |_, s| s.is_empty());
-            }
-        }
+            sockets.is_empty()
+        });
     }
 
     pub fn get_sockets_for_user(&self, user_id: &str) -> Vec<Arc<WsConnection>> {
@@ -324,6 +292,22 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_id_cannot_replace_a_connection_or_leak_a_quota_slot() {
+        let ns = Namespace::new();
+        let (original, mut rx) = socket("1.1", 1);
+        assert!(ns.try_add_socket(original, 2));
+        assert_eq!(ns.admit_socket(make_conn("1.1"), 2), Admit::Unavailable);
+        ns.add_socket(make_conn("1.1"));
+        assert_eq!(ns.get_connection_count(), 1);
+        ns.add_to_channel("1.1", "room");
+        ns.send_to_channel("room", Bytes::from_static(b"skip"), Some("1.1"));
+        ns.send_to_channel("room", Bytes::from_static(b"deliver"), Some("2.2"));
+        assert_eq!(rx.try_recv().unwrap(), "deliver");
+        ns.remove_socket("1.1");
+        assert_eq!(ns.get_connection_count(), 0);
+    }
+
+    #[test]
     fn test_add_and_remove_socket() {
         let ns = Namespace::new();
         let conn = make_conn("1.1");
@@ -355,6 +339,7 @@ mod tests {
         assert!(vacated);
         assert_eq!(ns.get_channel_socket_count("my-channel"), 0);
         assert!(ns.get_channels().is_empty());
+        assert!(ns.sockets.get("1.1").unwrap().get_channels().is_empty());
     }
 
     #[test]
@@ -402,11 +387,11 @@ mod tests {
         let ns = Namespace::new();
         let join =
             |socket, id, limit| ns.try_add_presence_member("ch", socket, id, &Value::Null, limit);
-        assert!(join("1", "alice", 0).is_err());
+        assert_eq!(join("1", "alice", 0), Err(PresenceError::Full));
         assert!(ns.presence.is_empty());
         assert!(join("1", "alice", 1).unwrap().0);
         assert!(!join("2", "alice", 1).unwrap().0);
-        assert!(join("3", "bob", 1).is_err());
+        assert_eq!(join("3", "bob", 1), Err(PresenceError::Full));
         assert_eq!(ns.get_presence_user_count("ch"), 1);
     }
 
@@ -463,6 +448,52 @@ mod tests {
         ns.remove_user("user1", "sock1");
         let sockets = ns.get_sockets_for_user("user1");
         assert!(sockets.is_empty());
+    }
+
+    #[test]
+    fn in_flight_snapshot_survives_replacement_and_new_sends_use_current_members() {
+        let ns = Namespace::new();
+        let (old, mut old_rx) = socket("1.1", 2);
+        let (new, mut new_rx) = socket("2.2", 2);
+        ns.add_socket(old.clone());
+        ns.add_socket(new.clone());
+        ns.add_to_channel("1.1", "room");
+        let snapshot = ns.channels.get("room").unwrap().clone();
+        ns.add_to_channel("2.2", "room");
+        ns.remove_socket("1.1");
+
+        assert_eq!(snapshot.len(), 1);
+        assert!(Arc::ptr_eq(&snapshot["1.1"], &old));
+        assert!(!old.is_subscribed("room"));
+        assert!(new.is_subscribed("room"));
+        ns.send_to_channel("room", Bytes::from_static(b"new"), None);
+        assert!(old_rx.try_recv().is_err());
+        assert_eq!(new_rx.try_recv().unwrap(), "new");
+    }
+
+    #[test]
+    fn concurrent_join_and_disconnect_leave_no_memberships() {
+        let ns = Namespace::new();
+        let gate = std::sync::Barrier::new(2);
+        let sockets: Vec<_> = (0..64).map(|i| make_conn(&format!("{i}.1"))).collect();
+        for socket in &sockets {
+            ns.add_socket(socket.clone());
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for socket in &sockets {
+                    gate.wait();
+                    ns.add_to_channel(&socket.socket_id, "room");
+                }
+            });
+            for socket in &sockets {
+                gate.wait();
+                ns.remove_socket(&socket.socket_id);
+            }
+        });
+        assert_eq!(ns.get_connection_count(), 0);
+        assert!(ns.channels.is_empty());
+        assert!(sockets.iter().all(|socket| !socket.is_subscribed("room")));
     }
 
     #[test]

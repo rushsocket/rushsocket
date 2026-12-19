@@ -3,42 +3,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use anyhow::Context;
 use dashmap::DashMap;
+use futures_util::StreamExt;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
-
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
+use super::RedisAdapter;
 use super::request_response::{Request, RequestType, Response, ResponsePayload};
 use crate::config::RedisConfig;
 use crate::metrics::Metrics;
 
-const BROADCAST_SUFFIX: &str = "#broadcast";
-const REQUEST_SUFFIX: &str = "#request";
-const RESPONSE_SUFFIX: &str = "#response";
-
-/// How often each node publishes a heartbeat through Redis (seconds).
 const HEARTBEAT_INTERVAL: u64 = 30;
-
-/// If no message is received on the subscriber for this long, force reconnect (seconds).
-/// This catches silently dead TCP connections (load balancer idle timeout, network partition, etc).
-// Invalidate signed-in sessions before peers age this node out (two heartbeats).
+// Close signed-in sessions before peers age this node out after two missed heartbeats.
 const SUBSCRIBER_TIMEOUT: u64 = HEARTBEAT_INTERVAL + 15;
 
-/// Message types that get broadcast to all nodes.
+/// Receivers own strings while queued. Publishers can serialize borrowed fields
+/// directly, including a full event frame, using the same wire format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
-pub enum BroadcastMessage {
+pub enum BroadcastMessage<S = String> {
     ChannelMessage {
-        app_id: String,
-        channel: String,
-        message: String,
-        excepting_id: Option<String>,
+        app_id: S,
+        channel: S,
+        message: S,
+        excepting_id: Option<S>,
     },
     TerminateUser {
-        app_id: String,
-        user_id: String,
+        app_id: S,
+        user_id: S,
     },
     /// Periodic heartbeat to keep Redis pub/sub connections alive.
     Heartbeat,
@@ -46,15 +42,15 @@ pub enum BroadcastMessage {
 
 /// Envelope for all pub/sub messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PubSubEnvelope {
-    pub sender_node: String,
-    pub payload: PubSubPayload,
+pub struct PubSubEnvelope<S = String> {
+    pub sender_node: S,
+    pub payload: PubSubPayload<S>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
-pub enum PubSubPayload {
-    Broadcast(BroadcastMessage),
+pub enum PubSubPayload<S = String> {
+    Broadcast(BroadcastMessage<S>),
     Request(Request),
     Response(Response),
 }
@@ -77,25 +73,32 @@ pub struct RpcBatch {
     pub responses: Vec<ResponsePayload>,
 }
 
+impl RpcBatch {
+    pub(super) fn has_all_responses(&self) -> bool {
+        self.complete && self.responses.len() == self.expected
+    }
+
+    pub(super) fn acknowledged(&self) -> bool {
+        self.has_all_responses()
+            && self
+                .responses
+                .iter()
+                .all(|r| matches!(r, ResponsePayload::Ack))
+    }
+}
+
 pub struct RedisPubSub {
-    /// Redis URL for creating connections.
-    redis_url: String,
-    /// Connection for broadcast publishes (channel messages, heartbeats).
+    client: redis::Client,
+    // A broadcast burst must not delay peer requests or replies.
     broadcast_conn: redis::aio::ConnectionManager,
-    /// Connection for control-plane publishes (requests, responses).
-    /// Separated from broadcast to prevent head-of-line blocking under bursty fan-out.
     control_conn: redis::aio::ConnectionManager,
-    /// Channel prefix.
-    prefix: String,
-    /// Timeout for cross-node requests.
+    broadcast_channel: String,
+    request_channel: String,
+    response_prefix: String,
     request_timeout: Duration,
-    /// Pending request/response tracking.
     pending: DashMap<String, mpsc::Sender<Response>>,
-    /// Node ID of this instance.
     node_id: String,
-    /// Known peer nodes: node_id -> last-seen instant (replaces PUBSUB NUMSUB).
     known_nodes: DashMap<String, std::time::Instant>,
-    /// Whether subscriptions are live and peer discovery is complete.
     subscribed: AtomicBool,
     pub(crate) metrics: Arc<Metrics>,
 }
@@ -116,10 +119,12 @@ impl RedisPubSub {
         let control_conn = client.get_connection_manager().await?;
 
         Ok(Self {
-            redis_url: config.url.clone(),
+            client,
             broadcast_conn,
             control_conn,
-            prefix: config.prefix.clone(),
+            broadcast_channel: format!("{}#broadcast", config.prefix),
+            request_channel: format!("{}#request", config.prefix),
+            response_prefix: format!("{}#response:", config.prefix),
             request_timeout: Duration::from_millis(config.request_timeout),
             pending: DashMap::new(),
             node_id: node_id.to_string(),
@@ -129,16 +134,8 @@ impl RedisPubSub {
         })
     }
 
-    fn broadcast_channel(&self) -> String {
-        format!("{}{}", self.prefix, BROADCAST_SUFFIX)
-    }
-
-    fn request_channel(&self) -> String {
-        format!("{}{}", self.prefix, REQUEST_SUFFIX)
-    }
-
-    fn response_channel(&self) -> String {
-        format!("{}{}:{}", self.prefix, RESPONSE_SUFFIX, self.node_id)
+    fn response_channel(&self, node: &str) -> String {
+        format!("{}{node}", self.response_prefix)
     }
 
     /// Publish a broadcast message to all nodes.
@@ -147,22 +144,23 @@ impl RedisPubSub {
         sender_node: &str,
         message: &BroadcastMessage,
     ) -> Result<(), redis::RedisError> {
-        self.publish_owned(sender_node, message.clone()).await
+        self.publish_broadcast(sender_node.to_owned(), message.clone())
+            .await
     }
 
-    pub(super) async fn publish_owned(
+    pub(super) async fn publish_broadcast<S: Serialize>(
         &self,
-        sender_node: &str,
-        message: BroadcastMessage,
+        sender_node: S,
+        message: BroadcastMessage<S>,
     ) -> Result<(), redis::RedisError> {
         let envelope = PubSubEnvelope {
-            sender_node: sender_node.to_string(),
+            sender_node,
             payload: PubSubPayload::Broadcast(message),
         };
-        let json = serde_json::to_string(&envelope).unwrap_or_default();
+        let json = serde_json::to_vec(&envelope).expect("serializable broadcast");
         self.broadcast_conn
             .clone()
-            .publish(self.broadcast_channel(), json)
+            .publish(&self.broadcast_channel, json)
             .await
     }
 
@@ -173,10 +171,11 @@ impl RedisPubSub {
         sender_node: &str,
         request_type: RequestType,
     ) -> Result<RpcBatch, redis::RedisError> {
-        let mut required: HashSet<_> = self.get_known_node_ids().into_iter().collect();
-        if matches!(request_type, RequestType::DiscoverPeers) {
-            required.clear();
-        }
+        let mut required: HashSet<_> = if matches!(request_type, RequestType::DiscoverPeers) {
+            HashSet::new()
+        } else {
+            self.get_known_node_ids().into_iter().collect()
+        };
         required.insert(self.node_id.clone());
         let pending = PendingRequest {
             id: uuid::Uuid::new_v4().to_string(),
@@ -185,7 +184,7 @@ impl RedisPubSub {
         let (tx, mut rx) = mpsc::channel(required.len().max(64));
         self.pending.insert(pending.id.clone(), tx);
         let envelope = PubSubEnvelope {
-            sender_node: sender_node.to_string(),
+            sender_node,
             payload: PubSubPayload::Request(Request {
                 request_id: pending.id.clone(),
                 sender_node: sender_node.to_string(),
@@ -196,7 +195,7 @@ impl RedisPubSub {
         let subscribers: usize = self
             .control_conn
             .clone()
-            .publish(self.request_channel(), json)
+            .publish(&self.request_channel, json)
             .await?;
         let expected = subscribers.max(required.len());
         let mut responses = HashMap::new();
@@ -225,9 +224,9 @@ impl RedisPubSub {
         target_node: &str,
         response: Response,
     ) -> Result<(), redis::RedisError> {
-        let channel = format!("{}{}:{}", self.prefix, RESPONSE_SUFFIX, target_node);
+        let channel = self.response_channel(target_node);
         let envelope = PubSubEnvelope {
-            sender_node: self.node_id.clone(),
+            sender_node: self.node_id.as_str(),
             payload: PubSubPayload::Response(response),
         };
         let json = serde_json::to_string(&envelope).expect("serializable RPC response");
@@ -236,8 +235,12 @@ impl RedisPubSub {
 
     /// Record that a peer node is alive (called on any message from that node).
     fn record_peer(&self, node_id: &str) {
-        self.known_nodes
-            .insert(node_id.to_string(), std::time::Instant::now());
+        let now = std::time::Instant::now();
+        if let Some(mut seen) = self.known_nodes.get_mut(node_id) {
+            *seen = now;
+        } else {
+            self.known_nodes.insert(node_id.to_owned(), now);
+        }
     }
 
     /// Whether this node's Redis subscriptions are live and peer discovery is complete.
@@ -256,16 +259,18 @@ impl RedisPubSub {
 
     /// Subscribe and listen for messages. Returns when worker senders are Closed.
     /// Subscribe-socket death reconnects inside this call with the same senders.
-    pub async fn listen(self: Arc<Self>, adapter: Arc<super::RedisAdapter>) {
+    pub async fn listen(self: Arc<Self>, adapter: Arc<RedisAdapter>) {
         self.listen_weak(Arc::downgrade(&adapter)).await;
     }
 
-    pub(super) async fn listen_weak(self: Arc<Self>, adapter: Weak<super::RedisAdapter>) {
+    pub(super) async fn listen_weak(self: Arc<Self>, adapter: Weak<RedisAdapter>) {
         let (fanout_tx, mut fanout_rx) = mpsc::channel::<BroadcastMessage>(1024);
         let (resp_tx, mut resp_rx) = mpsc::channel::<ResponseWork>(1024);
 
+        // Workers survive a reconnect, but are cancelled with this listener.
+        let mut workers = JoinSet::new();
         let adapter_fan = adapter.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(work) = fanout_rx.recv().await {
                 let Some(adapter) = adapter_fan.upgrade() else {
                     return;
@@ -274,7 +279,7 @@ impl RedisPubSub {
             }
         });
         let responder = self.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(work) = resp_rx.recv().await {
                 if let Err(e) = responder
                     .send_response(&work.target_node, work.response)
@@ -285,206 +290,190 @@ impl RedisPubSub {
             }
         });
 
-        let broadcast_ch = self.broadcast_channel();
-        let request_ch = self.request_channel();
-        let response_ch = self.response_channel();
-
         loop {
-            let result = self
-                .subscribe_loop(
-                    &adapter,
-                    &broadcast_ch,
-                    &request_ch,
-                    &response_ch,
-                    &fanout_tx,
-                    &resp_tx,
-                )
-                .await;
+            let result = self.subscribe_loop(&adapter, &fanout_tx, &resp_tx).await;
             if self.subscribed.swap(false, Ordering::AcqRel)
                 && let Some(adapter) = adapter.upgrade()
             {
                 adapter.local.close_signed_in_sockets();
             }
-            match result {
-                Ok(()) => {
-                    info!("Redis listen ended (worker senders closed)");
-                    break;
-                }
-                Err(e) => {
-                    error!("Redis subscribe loop error: {}, reconnecting in 1s...", e);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
+            let Err(e) = result else { return };
+            error!("Redis subscription failed, reconnecting in 1s: {e}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
-    /// Periodically publish a heartbeat to keep the Redis pub/sub connection alive.
-    /// This ensures traffic flows even when no real events are happening,
-    /// preventing silent TCP death from load balancer idle timeouts.
+    async fn announce(&self) {
+        if let Err(e) = self
+            .publish_broadcast(self.node_id.as_str(), BroadcastMessage::Heartbeat)
+            .await
+        {
+            warn!("Redis heartbeat failed: {e}");
+        }
+    }
+
     pub(crate) async fn heartbeat_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL)).await;
-
-            if let Err(e) = self
-                .publish(&self.node_id, &BroadcastMessage::Heartbeat)
-                .await
-            {
-                warn!("Failed to send heartbeat: {}", e);
-            } else {
-                debug!("Heartbeat sent");
-            }
+            self.announce().await;
         }
     }
 
+    async fn discover(&self, adapter: &Weak<RedisAdapter>) -> anyhow::Result<()> {
+        let batch = self
+            .request(&self.node_id, RequestType::DiscoverPeers)
+            .await?;
+        anyhow::ensure!(batch.acknowledged(), "peer discovery incomplete");
+        adapter
+            .upgrade()
+            .context("adapter dropped")?
+            .refresh_heartbeat()
+            .await?;
+        self.subscribed.store(true, Ordering::Release);
+        Ok(())
+    }
+
     async fn subscribe_loop(
-        self: &Arc<Self>,
-        adapter: &Weak<super::RedisAdapter>,
-        broadcast_ch: &str,
-        request_ch: &str,
-        response_ch: &str,
+        &self,
+        adapter: &Weak<RedisAdapter>,
         fanout_tx: &mpsc::Sender<BroadcastMessage>,
         resp_tx: &mpsc::Sender<ResponseWork>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let client = redis::Client::open(self.redis_url.as_str())?;
-        let mut pubsub = client.get_async_pubsub().await?;
-        pubsub.subscribe(broadcast_ch).await?;
-        pubsub.subscribe(request_ch).await?;
-        pubsub.subscribe(response_ch).await?;
+    ) -> anyhow::Result<()> {
+        let mut pubsub = self.client.get_async_pubsub().await?;
+        let response_channel = self.response_channel(&self.node_id);
+        pubsub
+            .subscribe(&[
+                &self.broadcast_channel,
+                &self.request_channel,
+                &response_channel,
+            ])
+            .await?;
+        info!("Redis pub/sub connected");
+        self.announce().await;
 
-        info!(
-            "Redis pub/sub subscribed to: {}, {}, {}",
-            broadcast_ch, request_ch, response_ch
-        );
-
-        // Announce ourselves now that subscriptions are live.
-        // This ensures peers discover us and we can receive their requests.
-        // Runs on every (re)connect so peers re-learn us after a reconnect too.
-        if let Err(e) = self
-            .publish(&self.node_id, &BroadcastMessage::Heartbeat)
-            .await
-        {
-            warn!("Failed to send announce heartbeat: {}", e);
-        }
-
-        // Poll discovery alongside the subscription stream so its own reply can
-        // arrive. Dropping this stream also cancels its readiness transition.
-        let discovery = async {
-            let batch = self
-                .request(&self.node_id, RequestType::DiscoverPeers)
-                .await?;
-            if !batch.complete {
-                return Err("peer discovery incomplete".into());
-            }
-            adapter
-                .upgrade()
-                .ok_or("adapter dropped")?
-                .refresh_heartbeat()
-                .await?;
-            self.subscribed.store(true, Ordering::Release);
-            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-        };
+        // Discovery needs replies from this stream. A disconnect must cancel
+        // discovery before it can mark a new subscription ready.
+        let discovery = self.discover(adapter);
         tokio::pin!(discovery);
         let mut discovering = true;
-
-        let mut msg_stream = pubsub.on_message();
-
-        use futures_util::StreamExt;
-
+        let mut messages = pubsub.on_message();
+        let timeout = Duration::from_secs(SUBSCRIBER_TIMEOUT);
         loop {
-            // Wait for next message OR timeout if nothing received for too long.
-            // This catches silently dead connections that never error — they just
-            // stop delivering messages.
             let msg = tokio::select! {
                 result = &mut discovery, if discovering => {
                     result?;
                     discovering = false;
                     continue;
                 }
-                msg = tokio::time::timeout(Duration::from_secs(SUBSCRIBER_TIMEOUT), msg_stream.next()) => msg,
+                msg = tokio::time::timeout(timeout, messages.next()) => {
+                    msg.context("Redis subscriber timed out")?.context("Redis stream ended")?
+                }
             };
 
-            match msg {
-                Ok(Some(msg)) => {
-                    let payload = msg.get_payload_bytes();
-                    if payload.is_empty() {
-                        continue;
-                    }
+            let envelope: PubSubEnvelope = match serde_json::from_slice(msg.get_payload_bytes()) {
+                Ok(envelope) => envelope,
+                Err(e) => {
+                    warn!("Invalid Redis pub/sub message: {e}");
+                    continue;
+                }
+            };
+            if envelope.sender_node != self.node_id {
+                self.record_peer(&envelope.sender_node);
+            } else if matches!(envelope.payload, PubSubPayload::Broadcast(_)) {
+                continue;
+            }
 
-                    let envelope: PubSubEnvelope = match serde_json::from_slice(payload) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            warn!("Failed to deserialize pub/sub message: {}", e);
-                            continue;
-                        }
+            match envelope.payload {
+                PubSubPayload::Broadcast(BroadcastMessage::Heartbeat) => {
+                    debug!("Heartbeat received from {}", envelope.sender_node);
+                }
+                PubSubPayload::Broadcast(broadcast) => match fanout_tx.try_send(broadcast) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        self.metrics
+                            .pubsub_broadcast_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Closed(_)) => return Ok(()),
+                },
+                PubSubPayload::Request(request) => {
+                    let Some(adapter) = adapter.upgrade() else {
+                        return Ok(());
                     };
-
-                    if envelope.sender_node != self.node_id {
-                        self.record_peer(&envelope.sender_node);
-                    } else if matches!(envelope.payload, PubSubPayload::Broadcast(_)) {
-                        continue;
-                    }
-
-                    match envelope.payload {
-                        PubSubPayload::Broadcast(BroadcastMessage::Heartbeat) => {
-                            debug!("Heartbeat received from {}", envelope.sender_node);
-                        }
-                        PubSubPayload::Broadcast(broadcast) => {
-                            match fanout_tx.try_send(broadcast) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    self.metrics
-                                        .pubsub_broadcast_dropped
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
-                            }
-                        }
-                        PubSubPayload::Request(request) => {
-                            let Some(adapter) = adapter.upgrade() else {
-                                return Ok(());
-                            };
-                            let response_payload = adapter.handle_request(&request).await;
-                            let response = Response {
-                                request_id: request.request_id,
-                                responder_node: self.node_id.clone(),
-                                payload: response_payload,
-                            };
-                            match resp_tx.try_send(ResponseWork {
-                                target_node: request.sender_node,
-                                response,
-                            }) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    warn!("Redis RPC response queue full")
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
-                            }
-                        }
-                        PubSubPayload::Response(response) => {
-                            if let Some(tx) = self.pending.get(&response.request_id) {
-                                let _ = tx.try_send(response);
-                            }
-                        }
+                    let payload = adapter.handle_request(&request).await;
+                    let work = ResponseWork {
+                        target_node: request.sender_node,
+                        response: Response {
+                            request_id: request.request_id,
+                            responder_node: self.node_id.clone(),
+                            payload,
+                        },
+                    };
+                    match resp_tx.try_send(work) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => warn!("Redis RPC response queue full"),
+                        Err(TrySendError::Closed(_)) => return Ok(()),
                     }
                 }
-                Ok(None) => {
-                    // Stream ended (Redis disconnected)
-                    error!("Redis pub/sub stream ended");
-                    return Err("Redis pub/sub stream ended".into());
-                }
-                Err(_) => {
-                    // Timeout — no message received for SUBSCRIBER_TIMEOUT seconds.
-                    // With heartbeats every 30s, this should never happen on a healthy connection.
-                    // If we get here, the connection is silently dead.
-                    error!(
-                        "No Redis pub/sub message received for {}s — connection likely dead, forcing reconnect",
-                        SUBSCRIBER_TIMEOUT
-                    );
-                    return Err(
-                        "Subscriber timeout — no messages received, connection likely dead".into(),
-                    );
+                PubSubPayload::Response(response) => {
+                    if let Some(tx) = self.pending.get(&response.request_id)
+                        && let Err(TrySendError::Full(_)) = tx.try_send(response)
+                    {
+                        warn!("Redis RPC reply queue full");
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_and_termination_require_every_peer_to_acknowledge() {
+        let mut batch = RpcBatch {
+            expected: 1,
+            complete: true,
+            responses: vec![],
+        };
+        assert!(!batch.acknowledged());
+        batch.responses.push(ResponsePayload::Count { count: 0 });
+        assert!(!batch.acknowledged());
+        batch.responses[0] = ResponsePayload::Ack;
+        assert!(batch.acknowledged());
+        batch.complete = false;
+        assert!(!batch.acknowledged());
+    }
+
+    #[test]
+    fn borrowed_broadcast_matches_the_cluster_wire_format() {
+        let message = r#"{"event":"greeting","data":"a \"quote\" and café"}"#;
+        let envelope = PubSubEnvelope {
+            sender_node: "node-1",
+            payload: PubSubPayload::Broadcast(BroadcastMessage::ChannelMessage {
+                app_id: "app",
+                channel: "private-example",
+                message,
+                excepting_id: Some("1.2"),
+            }),
+        };
+        let data = serde_json::to_vec(&envelope).unwrap();
+        let decoded: PubSubEnvelope = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::json!({
+                "sender_node": "node-1",
+                "payload": {
+                    "kind": "Broadcast",
+                    "type": "ChannelMessage",
+                    "app_id": "app",
+                    "channel": "private-example",
+                    "message": message,
+                    "excepting_id": "1.2"
+                }
+            })
+        );
     }
 }

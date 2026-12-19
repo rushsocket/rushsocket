@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use crate::auth;
 use crate::protocol::messages::{ClientMessage, ServerMessage};
 use crate::state::AppState;
@@ -7,68 +9,25 @@ use crate::websocket::connection::{UserInfo, WsConnection};
 
 pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &ClientMessage) {
     if !conn.app.enable_user_authentication {
-        conn.send(&ServerMessage::error(
-            "User authentication is not enabled",
-            Some(4009),
-        ));
-        return;
+        return conn.send_error(4009, "User authentication is not enabled");
     }
-
-    let data = match msg.data_object() {
-        Some(d) => d,
-        None => {
-            conn.send(&ServerMessage::error("Invalid signin data", Some(4009)));
-            return;
-        }
+    let Some(data) = msg.data_object() else {
+        return conn.send_error(4009, "Invalid signin data");
     };
-
-    let auth_str = match data.get("auth").and_then(|v| v.as_str()) {
-        Some(a) => a,
-        None => {
-            conn.send(&ServerMessage::error("No auth provided", Some(4009)));
-            return;
-        }
+    let Some(token) = data.get("auth").and_then(Value::as_str) else {
+        return conn.send_error(4009, "No auth provided");
     };
-
-    let user_data_str = match data.get("user_data").and_then(|v| v.as_str()) {
-        Some(d) => d,
-        None => {
-            conn.send(&ServerMessage::error("No user_data provided", Some(4009)));
-            return;
-        }
+    let Some(raw) = data.get("user_data").and_then(Value::as_str) else {
+        return conn.send_error(4009, "No user_data provided");
     };
-
-    if !auth::verify_signin_auth(
-        &conn.app.key,
-        &conn.app.secret,
-        &conn.socket_id,
-        user_data_str,
-        auth_str,
-    ) {
-        conn.send(&ServerMessage::error(
-            "Signin authentication failed",
-            Some(4009),
-        ));
-        return;
+    if !auth::verify_signin_auth(&conn.app.key, &conn.app.secret, &conn.socket_id, raw, token) {
+        return conn.send_error(4009, "Signin authentication failed");
     }
-
-    let user_data: serde_json::Value = match serde_json::from_str(user_data_str) {
-        Ok(d) => d,
-        Err(_) => {
-            conn.send(&ServerMessage::error("Invalid user_data JSON", Some(4009)));
-            return;
-        }
+    let Ok(user_data) = serde_json::from_str::<Value>(raw) else {
+        return conn.send_error(4009, "Invalid user_data JSON");
     };
-
-    let user_id = match user_data.get("id").and_then(super::user_id) {
-        Some(id) => id,
-        None => {
-            conn.send(&ServerMessage::error(
-                "user_data must contain id",
-                Some(4009),
-            ));
-            return;
-        }
+    let Some(user_id) = user_data.get("id").and_then(super::user_id) else {
+        return conn.send_error(4009, "user_data must contain id");
     };
 
     let previous = conn.user.lock().replace(UserInfo {
@@ -88,5 +47,5 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         .add_user(&conn.app.id, &user_id, &conn.socket_id)
         .await;
 
-    conn.send(&ServerMessage::signin_success(user_data_str));
+    conn.send(&ServerMessage::signin_success(raw));
 }

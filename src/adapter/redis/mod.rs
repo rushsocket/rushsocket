@@ -11,25 +11,49 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use lua::QUOTA_LUA;
-
 use super::local::LocalAdapter;
-use super::{Adapter, Admit, ChannelInfo, map_quota_eval};
-
-const OCCUPANCY_TTL_SECS: i64 = 15;
-
-/// Vacated iff no known peers, or every expected peer answered and the count sum is 0.
-pub(crate) fn vacated_from_peer_rpc(expected: usize, received: usize, remote_sum: usize) -> bool {
-    expected == 0 || (received == expected && remote_sum == 0)
-}
+use super::{Adapter, Admit, ChannelInfo, PresenceError, map_quota_eval};
 use crate::config::RedisConfig;
 use crate::protocol::channels::ChannelKind;
 use crate::websocket::connection::WsConnection;
-
-use pubsub::RedisPubSub;
+use lua::QUOTA_LUA;
+use pubsub::{RedisPubSub, RpcBatch};
 use request_response::{RequestType, ResponsePayload};
+
+const OCCUPANCY_TTL_SECS: i64 = 15;
+
+/// Only a complete set of count replies can establish that a channel is empty.
+fn peers_vacated(batch: &RpcBatch) -> Option<bool> {
+    if !batch.has_all_responses() {
+        return None;
+    }
+    batch
+        .responses
+        .iter()
+        .try_fold(true, |empty, reply| match reply {
+            ResponsePayload::Count { count } => Some(empty && *count == 0),
+            ResponsePayload::Ack => None,
+        })
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppStats {
+    connections: usize,
+    channels: HashMap<String, usize>,
+}
+
+type NodeStats = HashMap<String, AppStats>;
+type AppLocks = DashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+fn app_lock(locks: &AppLocks, app: &str) -> Arc<tokio::sync::Mutex<()>> {
+    if let Some(lock) = locks.get(app) {
+        return lock.clone();
+    }
+    locks.entry(app.to_owned()).or_default().clone()
+}
 
 pub struct RedisAdapter {
     local: LocalAdapter,
@@ -42,9 +66,9 @@ pub struct RedisAdapter {
     heartbeat_lock: tokio::sync::Mutex<()>,
     /// Only channels whose first-local claim has run can be restored.
     occupancy_claims: tokio::sync::Mutex<HashSet<String>>,
-    presence_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    presence_locks: AppLocks,
     /// Serialize same-node quota admits/removes per app (snapshot → Lua → local).
-    quota_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    quota_locks: AppLocks,
 }
 
 impl RedisAdapter {
@@ -76,14 +100,7 @@ impl RedisAdapter {
         format!("{}:connections:{}", self.prefix, app_id)
     }
 
-    fn quota_lock(&self, app_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.quota_locks
-            .entry(app_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    /// Caller must hold `quota_lock(app_id)` when `set_count` is `Some` (SET path).
+    /// Writes require the app's quota lock so count changes cannot overtake each other.
     async fn quota_eval(
         &self,
         app_id: &str,
@@ -92,30 +109,17 @@ impl RedisAdapter {
     ) -> Result<(bool, i64), redis::RedisError> {
         let key = self.connections_key(app_id);
         let stats_prefix = format!("{}:node_stats:", self.prefix);
-        let mode = if set_count.is_some() { 1i64 } else { 0 };
-        let new_count = set_count.unwrap_or(0);
-        let mut conn = self.cmd_conn.clone();
-        let result: Vec<i64> = redis::cmd("EVAL")
+        redis::cmd("EVAL")
             .arg(QUOTA_LUA)
             .arg(1)
-            .arg(&key)
+            .arg(key)
             .arg(&self.node_id)
-            .arg(new_count)
+            .arg(set_count.unwrap_or(0))
             .arg(limit)
-            .arg(mode)
-            .arg(&stats_prefix)
-            .query_async(&mut conn)
-            .await?;
-        let ok = result.first().copied().unwrap_or(0) == 1;
-        let sum = result.get(1).copied().unwrap_or(0);
-        Ok((ok, sum))
-    }
-
-    fn presence_lock(&self, app: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.presence_locks
-            .entry(app.to_owned())
-            .or_default()
-            .clone()
+            .arg(i64::from(set_count.is_some()))
+            .arg(stats_prefix)
+            .query_async(&mut self.cmd_conn.clone())
+            .await
     }
 
     fn occupancy_key(&self, app_id: &str, channel: &str) -> String {
@@ -127,8 +131,8 @@ impl RedisAdapter {
     }
 
     /// Collect local stats for this node (per-app connection counts and channel socket counts).
-    fn collect_local_stats(&self) -> serde_json::Value {
-        let mut apps = serde_json::Map::new();
+    fn collect_local_stats(&self) -> NodeStats {
+        let mut apps = NodeStats::new();
         for app_id in self.local.get_app_ids() {
             let Some(ns) = self.local.get_ns(&app_id) else {
                 continue;
@@ -136,32 +140,35 @@ impl RedisAdapter {
             let channels = ns
                 .channels
                 .iter()
-                .map(|entry| (entry.key().clone(), entry.value().len().into()))
+                .map(|entry| (entry.key().clone(), entry.value().len()))
                 .collect();
-            let mut stats = serde_json::json!({"connections": ns.get_connection_count()});
-            stats["channels"] = serde_json::Value::Object(channels);
-            apps.insert(app_id, stats);
+            apps.insert(
+                app_id,
+                AppStats {
+                    connections: ns.get_connection_count(),
+                    channels,
+                },
+            );
         }
-        serde_json::Value::Object(apps)
+        apps
     }
 
-    fn remote_socket_count(stats: &[serde_json::Value], app_id: &str, channel: &str) -> usize {
+    fn remote_socket_count(stats: &[NodeStats], app_id: &str, channel: &str) -> usize {
         stats
             .iter()
-            .filter_map(|node| node.get(app_id)?.get("channels")?.get(channel)?.as_u64())
-            .map(|count| count as usize)
+            .filter_map(|node| node.get(app_id)?.channels.get(channel))
             .sum()
     }
 
     /// Read stats from all known remote nodes via Redis.
-    async fn read_remote_stats(&self) -> Vec<serde_json::Value> {
+    async fn read_remote_stats(&self) -> Vec<NodeStats> {
         let node_ids = self.pubsub.get_known_node_ids();
         if node_ids.is_empty() {
             return vec![];
         }
         let keys: Vec<String> = node_ids.iter().map(|id| self.node_stats_key(id)).collect();
         let mut conn = self.cmd_conn.clone();
-        let values: Vec<Option<String>> = match conn.mget(&keys).await {
+        let values: Vec<Option<Vec<u8>>> = match conn.mget(&keys).await {
             Ok(v) => v,
             Err(e) => {
                 warn!("Failed to read remote stats from Redis: {}", e);
@@ -170,13 +177,12 @@ impl RedisAdapter {
         };
         values
             .into_iter()
-            .filter_map(|v| v.and_then(|s| serde_json::from_str(&s).ok()))
+            .flatten()
+            .filter_map(|s| serde_json::from_slice(&s).ok())
             .collect()
     }
 
-    /// Background loop: write local stats to Redis every 5 seconds with 15s TTL.
-    /// Writes immediately on start so peers cannot reap this node's quota field
-    /// during the first 5s window.
+    // Discovery also refreshes the lease so peers can count this node immediately.
     async fn refresh_heartbeat(&self) -> Result<(), redis::RedisError> {
         let _guard = self.heartbeat_lock.lock().await;
         let result = self.write_heartbeat().await;
@@ -187,15 +193,15 @@ impl RedisAdapter {
     async fn write_heartbeat(&self) -> Result<(), redis::RedisError> {
         let stats = self.collect_local_stats();
         let mut conn = self.cmd_conn.clone();
-        conn.set_ex::<_, _, ()>(self.node_stats_key(&self.node_id), stats.to_string(), 15)
+        let data = serde_json::to_vec(&stats).expect("node stats contain only names and counts");
+        conn.set_ex::<_, _, ()>(self.node_stats_key(&self.node_id), data, 15)
             .await?;
-        for app in self.local.get_app_ids() {
-            let channels = self.local.get_channels(&app).await;
-            self.refresh_presence(&app, &channels).await?;
-            let lock = self.quota_lock(&app);
-            let _guard = lock.lock().await;
-            let count = self.local.get_connection_count(&app).await as i64;
-            self.quota_eval(&app, Some(count), -1).await?;
+        for (app, snapshot) in &stats {
+            self.refresh_presence(app, &snapshot.channels).await?;
+            let _guard = app_lock(&self.quota_locks, app).lock_owned().await;
+            // Re-read under the lock. A connection may have arrived during SETEX.
+            let count = self.local.get_connection_count(app).await as i64;
+            self.quota_eval(app, Some(count), -1).await?;
         }
         self.refresh_occupancy().await
     }
@@ -333,37 +339,29 @@ impl Adapter for RedisAdapter {
     }
 
     async fn try_add_socket(&self, app_id: &str, conn: Arc<WsConnection>, limit: i64) -> Admit {
-        let lock = self.quota_lock(app_id);
-        let _g = lock.lock().await;
+        let _guard = app_lock(&self.quota_locks, app_id).lock_owned().await;
         let local_count = self.local.get_connection_count(app_id).await as i64;
-        let next = local_count + 1;
-        match self.quota_eval(app_id, Some(next), limit).await {
-            Ok((ok, _)) => match map_quota_eval(limit, Ok(ok)) {
-                Admit::Ok => {}
-                other => return other,
-            },
-            Err(e) => {
-                warn!("Redis quota EVAL failed: {e}");
-                match map_quota_eval(limit, Err(())) {
-                    Admit::Ok => {}
-                    other => return other,
-                }
-            }
+        let result = self
+            .quota_eval(app_id, Some(local_count + 1), limit)
+            .await
+            .map(|(admitted, _)| admitted)
+            .map_err(|e| warn!("Redis quota EVAL failed: {e}"));
+        let admission = map_quota_eval(limit, result);
+        if admission != Admit::Ok {
+            return admission;
         }
-        match self.local.try_add_socket(app_id, conn, -1).await {
-            Admit::Ok => Admit::Ok,
-            other => {
-                if let Err(e) = self.quota_eval(app_id, Some(local_count), -1).await {
-                    warn!("Redis quota rollback failed: {e}");
-                }
-                other
-            }
+        // A duplicate socket ID must leave the existing local socket and quota intact.
+        let local = self.local.try_add_socket(app_id, conn, -1).await;
+        if local != Admit::Ok
+            && let Err(e) = self.quota_eval(app_id, Some(local_count), -1).await
+        {
+            warn!("Redis quota rollback failed: {e}");
         }
+        local
     }
 
     async fn remove_socket(&self, app_id: &str, socket_id: &str) -> Vec<String> {
-        let lock = self.quota_lock(app_id);
-        let _g = lock.lock().await;
+        let _guard = app_lock(&self.quota_locks, app_id).lock_owned().await;
         let vacated = self.local.remove_socket(app_id, socket_id).await;
         for channel in &vacated {
             self.stop_refreshing(app_id, channel).await;
@@ -412,15 +410,16 @@ impl Adapter for RedisAdapter {
         message: Bytes,
         excepting_id: Option<&str>,
     ) -> anyhow::Result<()> {
-        // Broadcast to other nodes (extract &str from Bytes — zero-copy since all messages are UTF-8)
-        let message_str = std::str::from_utf8(&message).unwrap_or_default();
         let broadcast = pubsub::BroadcastMessage::ChannelMessage {
-            app_id: app_id.to_string(),
-            channel: channel.to_string(),
-            message: message_str.to_string(),
-            excepting_id: excepting_id.map(|s| s.to_string()),
+            app_id,
+            channel,
+            message: std::str::from_utf8(&message)?,
+            excepting_id,
         };
-        let published = self.pubsub.publish_owned(&self.node_id, broadcast).await;
+        let published = self
+            .pubsub
+            .publish_broadcast(self.node_id.as_str(), broadcast)
+            .await;
         // Send to local sockets (Bytes refcount shared across recipients)
         self.local
             .send_to_channel(app_id, channel, message, excepting_id)
@@ -439,14 +438,11 @@ impl Adapter for RedisAdapter {
     }
 
     async fn get_channels(&self, app_id: &str) -> Vec<String> {
-        let mut all_channels: std::collections::HashSet<String> =
+        let mut all_channels: HashSet<_> =
             self.local.get_channels(app_id).await.into_iter().collect();
-        let remote_stats = self.read_remote_stats().await;
-        for stats in &remote_stats {
-            if let Some(app) = stats.get(app_id)
-                && let Some(channels) = app["channels"].as_object()
-            {
-                all_channels.extend(channels.keys().cloned());
+        for mut stats in self.read_remote_stats().await {
+            if let Some(app) = stats.remove(app_id) {
+                all_channels.extend(app.channels.into_keys());
             }
         }
         all_channels.into_iter().collect()
@@ -511,16 +507,11 @@ impl Adapter for RedisAdapter {
         user_id: &str,
         user_info: &serde_json::Value,
     ) -> bool {
-        match self
-            .try_add_presence_member(app_id, channel, socket_id, user_id, user_info, usize::MAX)
+        self.try_add_presence_member(app_id, channel, socket_id, user_id, user_info, usize::MAX)
             .await
-        {
-            Ok((is_new, _)) => is_new,
-            Err(()) => false,
-        }
+            .is_ok_and(|(is_new, _)| is_new)
     }
 
-    #[allow(clippy::result_unit_err)]
     async fn try_add_presence_member(
         &self,
         app_id: &str,
@@ -529,7 +520,7 @@ impl Adapter for RedisAdapter {
         user_id: &str,
         user_info: &serde_json::Value,
         max_members: usize,
-    ) -> Result<(bool, HashMap<String, serde_json::Value>), ()> {
+    ) -> Result<(bool, HashMap<String, serde_json::Value>), PresenceError> {
         self.join_presence(app_id, channel, socket_id, user_id, user_info, max_members)
             .await
     }
@@ -587,14 +578,7 @@ impl Adapter for RedisAdapter {
                 },
             )
             .await?;
-        anyhow::ensure!(
-            batch.complete
-                && batch
-                    .responses
-                    .iter()
-                    .all(|r| matches!(r, ResponsePayload::Ack)),
-            "missing peer acknowledgement"
-        );
+        anyhow::ensure!(batch.acknowledged(), "missing peer acknowledgement");
         Ok(())
     }
 
@@ -604,6 +588,10 @@ impl Adapter for RedisAdapter {
 
     async fn get_local_connection_count(&self, app_id: &str) -> usize {
         self.local.get_connection_count(app_id).await
+    }
+
+    async fn get_local_channel_count(&self, app_id: &str) -> usize {
+        self.local.get_local_channel_count(app_id).await
     }
 
     async fn get_local_channels(&self, app_id: &str) -> Vec<String> {
@@ -634,12 +622,14 @@ impl Adapter for RedisAdapter {
         }
         let key = self.occupancy_key(app_id, channel);
         let mut conn = self.cmd_conn.clone();
-        // Every first-local join changes the token so an older vacate check
-        // cannot delete a newer occupancy claim, including on the same node.
         let claim = redis::cmd("EVAL")
-            .arg("local old = redis.call('EXISTS', KEYS[1]); redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]); return 1-old")
-            .arg(1).arg(&key).arg(uuid::Uuid::new_v4().to_string()).arg(OCCUPANCY_TTL_SECS)
-            .query_async(&mut conn).await;
+            .arg(lua::CLAIM_OCCUPANCY)
+            .arg(1)
+            .arg(&key)
+            .arg(uuid::Uuid::new_v4().to_string())
+            .arg(OCCUPANCY_TTL_SECS)
+            .query_async(&mut conn)
+            .await;
         {
             let mut claims = self.occupancy_claims.lock().await;
             if self.local.get_channel_socket_count(app_id, channel).await > 0 {
@@ -674,9 +664,7 @@ impl Adapter for RedisAdapter {
                 return false;
             }
         };
-        // Real-time check: local + broadcast to peers for actual socket count.
-        // We cannot use get_channel_socket_count here because it uses stats heartbeat
-        // data which may be stale. Vacated checks require real-time accuracy.
+        // Heartbeat snapshots are too stale to decide when to release a claim.
         let local_count = self.local.get_channel_socket_count(app_id, channel).await;
         if local_count > 0 {
             return false;
@@ -685,52 +673,38 @@ impl Adapter for RedisAdapter {
             app_id: app_id.to_string(),
             channel: channel.to_string(),
         };
-        let complete_zero = match self.pubsub.request(&self.node_id, request).await {
-            Ok(batch) => {
-                let remote: usize = batch
-                    .responses
-                    .iter()
-                    .filter_map(|r| match r {
-                        ResponsePayload::Count { count } => Some(*count),
-                        _ => None,
-                    })
-                    .sum();
-                if batch.complete
-                    && vacated_from_peer_rpc(batch.expected, batch.responses.len(), remote)
-                {
-                    true
-                } else {
-                    if !batch.complete || batch.responses.len() != batch.expected {
-                        self.pubsub
-                            .metrics
-                            .vacate_rpc_incomplete
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        warn!(
-                            expected = batch.expected,
-                            received = batch.responses.len(),
-                            remote,
-                            "Vacate RPC incomplete; not deleting occupancy"
-                        );
-                    }
-                    false
-                }
-            }
+        let incomplete = &self.pubsub.metrics.vacate_rpc_incomplete;
+        let batch = match self.pubsub.request(&self.node_id, request).await {
+            Ok(batch) => batch,
             Err(e) => {
-                self.pubsub
-                    .metrics
-                    .vacate_rpc_incomplete
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                incomplete.fetch_add(1, Ordering::Relaxed);
                 warn!("Vacate RPC failed: {e}");
-                false
+                return false;
             }
         };
-        if !complete_zero {
+        let Some(vacated) = peers_vacated(&batch) else {
+            incomplete.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                expected = batch.expected,
+                received = batch.responses.len(),
+                "Missing or invalid peer counts, keeping occupancy"
+            );
+            return false;
+        };
+        if !vacated {
             return false;
         }
         redis::cmd("EVAL")
-            .arg("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end; return 0")
-            .arg(1).arg(&key).arg(token)
-            .query_async(&mut conn).await.unwrap_or_else(|e| { warn!("Redis occupancy release failed: {e}"); false })
+            .arg(lua::RELEASE_OCCUPANCY)
+            .arg(1)
+            .arg(&key)
+            .arg(token)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Redis occupancy release failed: {e}");
+                false
+            })
     }
 
     fn is_ready(&self) -> bool {
@@ -744,94 +718,104 @@ impl Adapter for RedisAdapter {
 
 #[cfg(test)]
 mod occupancy_tests {
-    use super::vacated_from_peer_rpc;
+    use super::{
+        ResponsePayload::{Ack, Count},
+        RpcBatch, peers_vacated,
+    };
 
     #[test]
-    fn expected_zero_is_vacated() {
-        assert!(vacated_from_peer_rpc(0, 0, 0));
+    fn no_peers_is_vacated() {
+        assert_eq!(
+            peers_vacated(&RpcBatch {
+                expected: 0,
+                complete: true,
+                responses: vec![]
+            }),
+            Some(true)
+        );
     }
 
     #[test]
-    fn complete_zero_is_vacated() {
-        assert!(vacated_from_peer_rpc(2, 2, 0));
+    fn all_peer_counts_must_be_zero() {
+        let mut batch = RpcBatch {
+            expected: 2,
+            complete: true,
+            responses: vec![Count { count: 0 }, Count { count: 0 }],
+        };
+        assert_eq!(peers_vacated(&batch), Some(true));
+        batch.responses[1] = Count { count: 1 };
+        assert_eq!(peers_vacated(&batch), Some(false));
     }
 
     #[test]
-    fn timeout_partial_is_not_vacated() {
-        assert!(!vacated_from_peer_rpc(3, 1, 0));
-        assert!(!vacated_from_peer_rpc(2, 0, 0));
+    fn missing_and_unexpected_replies_keep_occupancy() {
+        for expected in [0, 2] {
+            let batch = RpcBatch {
+                expected,
+                complete: true,
+                responses: vec![Count { count: 0 }],
+            };
+            assert_eq!(peers_vacated(&batch), None);
+        }
     }
 
     #[test]
-    fn complete_but_remote_members_is_not_vacated() {
-        assert!(!vacated_from_peer_rpc(2, 2, 5));
+    fn acknowledgements_are_not_counts() {
+        let batch = RpcBatch {
+            expected: 1,
+            complete: true,
+            responses: vec![Ack],
+        };
+        assert_eq!(peers_vacated(&batch), None);
     }
 
     #[test]
-    fn oneshot_cancel_empty_with_peers_is_not_vacated() {
-        assert!(!vacated_from_peer_rpc(1, 0, 0));
+    fn timeout_keeps_occupancy_even_if_the_number_of_replies_matches() {
+        let batch = RpcBatch {
+            expected: 1,
+            complete: false,
+            responses: vec![Count { count: 0 }],
+        };
+        assert_eq!(peers_vacated(&batch), None);
     }
 }
 
 #[cfg(test)]
 mod live_tests {
-    /// Optional live Redis check. Compiles in every `cargo test`; no-ops without REDIS_URL.
-    /// CI: export REDIS_URL=redis://127.0.0.1:6379
+    use redis::AsyncCommands;
+
     #[tokio::test]
-    async fn quota_lua_set_get_and_reap() {
+    async fn quota_uses_absolute_counts_and_reaps_missing_peers() -> redis::RedisResult<()> {
         let Ok(url) = std::env::var("REDIS_URL") else {
-            eprintln!("skipping live Redis test (set REDIS_URL to run)");
-            return;
+            return Ok(());
         };
-        let client = redis::Client::open(url.as_str()).expect("redis url");
-        let mut conn = client
-            .get_multiplexed_async_connection()
-            .await
-            .expect("redis connect");
-        let hash = format!("rushsocket-test:connections:{}", uuid::Uuid::new_v4());
-        let node = "node-a";
-        let stats_prefix = "rushsocket-test:node_stats:";
-        let stats_key = format!("{stats_prefix}{node}");
-        let _: () = redis::cmd("SET")
-            .arg(&stats_key)
-            .arg("{}")
-            .arg("EX")
-            .arg(15)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        let set: Vec<i64> = redis::cmd("EVAL")
-            .arg(super::lua::QUOTA_LUA)
-            .arg(1)
-            .arg(&hash)
-            .arg(node)
-            .arg(2)
-            .arg(10)
-            .arg(1)
-            .arg(stats_prefix)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(set[0], 1);
-        assert_eq!(set[1], 2);
-        let get: Vec<i64> = redis::cmd("EVAL")
-            .arg(super::lua::QUOTA_LUA)
-            .arg(1)
-            .arg(&hash)
-            .arg(node)
-            .arg(0)
-            .arg(-1)
-            .arg(0)
-            .arg(stats_prefix)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(get[1], 2);
-        let _: () = redis::cmd("DEL")
-            .arg(&hash)
-            .arg(&stats_key)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
+        let config = super::RedisConfig {
+            url,
+            prefix: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        let adapter = super::RedisAdapter::new(&config, Default::default()).await?;
+        let mut conn = adapter.cmd_conn.clone();
+        let hash = adapter.connections_key("app");
+        let live = adapter.node_stats_key("peer");
+        conn.set_ex::<_, _, ()>(&live, "{}", 30).await?;
+        conn.hset_multiple::<_, _, _, ()>(&hash, &[("peer", 2), ("stale", 99)])
+            .await?;
+        conn.expire::<_, ()>(&hash, 30).await?;
+
+        let _guard = super::app_lock(&adapter.quota_locks, "app")
+            .lock_owned()
+            .await;
+        let quota = |count, limit| adapter.quota_eval("app", count, limit);
+        assert_eq!(quota(Some(2), 4).await?, (true, 4));
+        assert!(!conn.hexists::<_, _, bool>(&hash, "stale").await?);
+        assert_eq!(quota(Some(2), 4).await?, (true, 4));
+        assert_eq!(quota(Some(3), 4).await?, (false, 5));
+        assert_eq!(quota(None, -1).await?, (true, 4));
+        assert_eq!(quota(Some(3), -1).await?, (true, 5));
+        conn.del::<_, ()>(&live).await?;
+        assert_eq!(quota(None, -1).await?, (true, 3));
+        conn.del::<_, ()>(&hash).await?;
+        Ok(())
     }
 }

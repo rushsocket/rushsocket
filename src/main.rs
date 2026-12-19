@@ -2,17 +2,15 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+use anyhow::Context;
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use rushsocket::config::Config;
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "rushsocket",
-    about = "Pusher Protocol v7 compatible WebSocket server"
-)]
+#[derive(Parser)]
+#[command(version, about)]
 struct Cli {
     /// Path to config file
     #[arg(short, long)]
@@ -21,19 +19,13 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-
-    // Load config
-    let config = if let Some(path) = &cli.config {
-        Config::load(path).unwrap_or_else(|e| {
-            eprintln!("Error: Could not load config file '{}': {}", path, e);
-            std::process::exit(1);
-        })
-    } else {
-        Config::default()
+    let config = match Cli::parse().config {
+        Some(path) => {
+            Config::load(&path).with_context(|| format!("Could not load config file '{path}'"))?
+        }
+        None => Config::default(),
     };
 
-    // Init logging
     let filter = if config.debug {
         EnvFilter::new("rushsocket=debug,tower_http=debug")
     } else {

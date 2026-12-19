@@ -91,6 +91,7 @@ key_path = "localhost-key.pem"
 id = "tls-test"
 key = "test-key"
 secret = "test-secret"
+webhook_url = "https://localhost/webhook"
 "#,
         addr.port()
     )?;
@@ -147,6 +148,8 @@ secret = "test-secret"
     .await??;
 
     let cert = reqwest::Certificate::from_pem(include_bytes!("fixtures/tls/localhost.pem"))?;
+    // The test client runs in a different process from the server.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .add_root_certificate(cert)

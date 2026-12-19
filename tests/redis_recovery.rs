@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rushsocket::adapter::redis::RedisAdapter;
-use rushsocket::adapter::{Adapter, Admit};
+use rushsocket::adapter::{Adapter, Admit, PresenceError};
 use rushsocket::app::App;
 use rushsocket::config::{AppConfig, RedisConfig};
 use rushsocket::metrics::Metrics;
@@ -115,6 +115,12 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
     let user = socket("1.1");
     assert_eq!(b.try_add_socket(APP, user.clone(), 2).await, Admit::Ok);
 
+    assert_eq!(
+        b.try_add_socket(APP, socket("1.1"), 2).await,
+        Admit::Unavailable
+    );
+    assert_eq!(a.get_connection_count(APP).await, 1);
+    assert!(Arc::ptr_eq(&user, &b.get_socket(APP, "1.1").await.unwrap()));
     let first = b.add_to_channel(APP, "1.1", "public-room").await;
     assert!(
         b.is_channel_globally_occupied(APP, "public-room", first)
@@ -199,10 +205,10 @@ async fn redis_restart_peer_acknowledgements_and_presence_leases() -> anyhow::Re
     })
     .await
     .expect("listener retained its adapter");
-    assert!(
+    assert_eq!(
         a.try_add_presence_member(APP, CHANNEL, "2.2", "carol", &info, 2)
-            .await
-            .is_err()
+            .await,
+        Err(PresenceError::Full)
     );
     timeout(Duration::from_secs(26), async {
         while a.get_presence_user_count(APP, CHANNEL).await != 1 {

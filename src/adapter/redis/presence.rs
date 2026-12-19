@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use redis::{Cmd, RedisError};
 use serde_json::Value;
 
-use super::{Adapter, RedisAdapter};
+use super::{Adapter, PresenceError, RedisAdapter, app_lock};
 
 pub(super) type Members = HashMap<String, Value>;
 type Reply = (i64, HashMap<String, String>);
@@ -21,26 +21,35 @@ impl RedisAdapter {
         cmd
     }
 
-    async fn local_roster(&self, app: &str, channel: &str) -> String {
-        let members = self.local.get_presence_members(app, channel).await;
-        let encoded: HashMap<_, _> = members
-            .into_iter()
-            .map(|(id, info)| (id, info.to_string()))
-            .collect();
-        serde_json::to_string(&encoded).expect("string map is serializable")
+    // Lua stores each user_info as a JSON string. Stream the map directly
+    // from the local roster without cloning the user IDs or nested values.
+    fn local_roster(&self, app: &str, channel: &str) -> Vec<u8> {
+        use serde::Serializer;
+
+        let Some(ns) = self.local.get_ns(app) else {
+            return b"{}".to_vec();
+        };
+        let Some(members) = ns.presence.get(channel) else {
+            return b"{}".to_vec();
+        };
+        let mut out = Vec::new();
+        serde_json::Serializer::new(&mut out)
+            .collect_map(members.iter().map(|(id, (info, _))| (id, info.to_string())))
+            .expect("string map is serializable");
+        out
     }
 
     pub(super) async fn refresh_presence(
         &self,
         app: &str,
-        channels: &[String],
+        channels: &HashMap<String, usize>,
     ) -> Result<(), RedisError> {
-        let _guard = self.presence_lock(app).lock_owned().await;
+        let _guard = app_lock(&self.presence_locks, app).lock_owned().await;
         let mut pipeline = redis::pipe();
-        for channel in channels {
+        for channel in channels.keys() {
             if crate::protocol::channels::ChannelKind::from_name(channel).is_presence() {
                 let mut cmd = self.presence_command(app, channel, "refresh");
-                cmd.arg(self.local_roster(app, channel).await);
+                cmd.arg(self.local_roster(app, channel));
                 pipeline.add_command(cmd).ignore();
             }
         }
@@ -72,19 +81,22 @@ impl RedisAdapter {
         user: &str,
         info: &Value,
         max: usize,
-    ) -> Result<(bool, Members), ()> {
-        let _guard = self.presence_lock(app).lock_owned().await;
+    ) -> Result<(bool, Members), PresenceError> {
+        let _guard = app_lock(&self.presence_locks, app).lock_owned().await;
         let (status, members): Reply = self
             .presence_command(app, channel, "add")
-            .arg(self.local_roster(app, channel).await)
+            .arg(self.local_roster(app, channel))
             .arg(user)
             .arg(info.to_string())
             .arg(max)
             .query_async(&mut self.cmd_conn.clone())
             .await
-            .map_err(|e| tracing::warn!("Redis presence add failed: {e}"))?;
+            .map_err(|e| {
+                tracing::warn!("Redis presence add failed: {e}");
+                PresenceError::Unavailable
+            })?;
         if status < 0 {
-            return Err(());
+            return Err(PresenceError::Full);
         }
         let members = decode(members);
         let stored_info = members.get(user).unwrap_or(info);
@@ -101,7 +113,7 @@ impl RedisAdapter {
         socket: &str,
         user: &str,
     ) -> bool {
-        let _guard = self.presence_lock(app).lock_owned().await;
+        let _guard = app_lock(&self.presence_locks, app).lock_owned().await;
         let last_local = self
             .local
             .remove_presence_member(app, channel, socket, user)
@@ -110,7 +122,7 @@ impl RedisAdapter {
             return false;
         }
         self.presence_command(app, channel, "remove")
-            .arg(self.local_roster(app, channel).await)
+            .arg(self.local_roster(app, channel))
             .arg(user)
             .query_async(&mut self.cmd_conn.clone())
             .await

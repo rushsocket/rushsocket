@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::adapter::PresenceError;
 use crate::auth;
 use crate::protocol::channels::{self, ChannelKind};
 use crate::protocol::messages::{ClientMessage, ServerMessage};
@@ -11,10 +12,8 @@ use crate::webhook::WebhookEvent;
 use crate::websocket::connection::WsConnection;
 
 struct PresenceJoin {
-    user_id: String,
-    user_info: Value,
-    is_new: bool,
     members: HashMap<String, Value>,
+    added: Option<(String, bytes::Bytes)>,
 }
 
 async fn join_presence(
@@ -22,14 +21,16 @@ async fn join_presence(
     conn: &WsConnection,
     channel: &str,
     raw: &str,
-) -> Result<PresenceJoin, &'static str> {
-    let mut data: Value = serde_json::from_str(raw).map_err(|_| "Invalid channel_data JSON")?;
+) -> Result<PresenceJoin, ServerMessage> {
+    let invalid = |message| ServerMessage::subscription_error(channel, message, 403);
+    let mut data: Value =
+        serde_json::from_str(raw).map_err(|_| invalid("Invalid channel_data JSON"))?;
     let user_id = data
         .get("user_id")
         .and_then(super::user_id)
-        .ok_or("channel_data must contain user_id")?;
+        .ok_or_else(|| invalid("channel_data must contain user_id"))?;
     if data.to_string().len() > conn.app.max_presence_member_size_in_kb.saturating_mul(1024) {
-        return Err("Member data too large");
+        return Err(invalid("Member data too large"));
     }
     let user_info = data
         .get_mut("user_info")
@@ -46,23 +47,27 @@ async fn join_presence(
             conn.app.max_presence_members_per_channel,
         )
         .await
-        .map_err(|_| "Over presence member limit")?;
-    Ok(PresenceJoin {
-        user_id,
-        user_info,
-        is_new,
-        members,
-    })
+        .map_err(|err| {
+            let status = match err {
+                PresenceError::Full => 403,
+                PresenceError::Unavailable => 503,
+            };
+            ServerMessage::subscription_error(channel, &err.to_string(), status)
+        })?;
+    let added = is_new.then(|| {
+        let event = ServerMessage::member_added(channel, &user_id, &user_info);
+        (user_id.clone(), event.to_json().into())
+    });
+    conn.set_presence(channel.to_owned(), user_id, user_info);
+    Ok(PresenceJoin { members, added })
 }
 
 pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &ClientMessage) {
     let Some(data) = msg.data_object() else {
-        conn.send(&ServerMessage::error("Invalid data", Some(4009)));
-        return;
+        return conn.send_error(4009, "Invalid data");
     };
     let Some(channel) = data.get("channel").and_then(Value::as_str) else {
-        conn.send(&ServerMessage::error("No channel provided", Some(4009)));
-        return;
+        return conn.send_error(4009, "No channel provided");
     };
     let reject = |message, status| {
         conn.send(&ServerMessage::subscription_error(channel, message, status));
@@ -112,7 +117,10 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         if let Some(raw) = channel_data {
             match join_presence(state, conn, channel, raw).await {
                 Ok(join) => presence = Some(join),
-                Err(message) => return reject(message, 403),
+                Err(error) => {
+                    conn.send(&error);
+                    return;
+                }
             }
         }
     }
@@ -121,14 +129,11 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
         .adapter
         .add_to_channel(app_id, &conn.socket_id, channel)
         .await;
-    conn.add_channel(channel.to_owned());
-    if let Some(join) = &presence {
-        conn.set_presence(
-            channel.to_owned(),
-            join.user_id.clone(),
-            join.user_info.clone(),
-        );
-    } else {
+    // Custom adapters may leave subscription tracking to the protocol layer.
+    if !conn.is_subscribed(channel) {
+        conn.add_channel(channel.to_owned());
+    }
+    if presence.is_none() {
         conn.send(&ServerMessage::subscription_succeeded(channel));
     }
 
@@ -144,19 +149,13 @@ pub async fn handle(state: &Arc<AppState>, conn: &Arc<WsConnection>, msg: &Clien
 
     if let Some(join) = presence {
         conn.send(&ServerMessage::presence_snapshot(channel, &join.members));
-        if join.is_new {
-            let added = ServerMessage::member_added(channel, &join.user_id, &join.user_info);
+        if let Some((user_id, event)) = join.added {
             state
                 .adapter
-                .send_to_channel(
-                    app_id,
-                    channel,
-                    added.to_json().into(),
-                    Some(&conn.socket_id),
-                )
+                .send_to_channel(app_id, channel, event, Some(&conn.socket_id))
                 .await;
             if let Some(wh) = webhook {
-                wh.send(WebhookEvent::member_added(channel, &join.user_id));
+                wh.send(WebhookEvent::member_added(channel, &user_id));
             }
         }
     } else {
@@ -179,7 +178,7 @@ async fn replay_cache(state: &Arc<AppState>, conn: &Arc<WsConnection>, channel: 
     if !conn.app.enable_cache_channels {
         return;
     }
-    let cache_key = format!("cache:{}:{}", conn.app.id, channel);
+    let cache_key = crate::cache::channel_key(&conn.app.id, channel);
     match state.cache.get(&cache_key).await {
         Some(cached) => {
             conn.send_raw(bytes::Bytes::from(cached));

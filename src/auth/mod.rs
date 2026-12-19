@@ -1,13 +1,29 @@
+use std::collections::BTreeMap;
+
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
+fn new_mac(secret: &str) -> HmacSha256 {
+    HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length")
+}
+
+fn verify_mac(mac: HmacSha256, signature: &str) -> bool {
+    // Compare the exact lowercase wire representation without allocating a String.
+    let mut expected = [0; 64];
+    hex::encode_to_slice(mac.finalize().into_bytes(), &mut expected).expect("SHA-256 hex length");
+    expected.as_slice().ct_eq(signature.as_bytes()).into()
+}
+
+fn signature<'a>(auth: &'a str, key: &str) -> Option<&'a str> {
+    auth.strip_prefix(key)?.strip_prefix(':')
+}
+
 /// Sign a message with HMAC-SHA256 and return hex-encoded signature.
 pub fn sign(secret: &str, message: &str) -> String {
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
+    let mut mac = new_mac(secret);
     mac.update(message.as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
@@ -23,19 +39,10 @@ pub fn verify_channel_auth(
     channel_data: Option<&str>,
     auth: &str,
 ) -> bool {
-    // Check key prefix without allocating
-    let rest = match auth.strip_prefix(app_key) {
-        Some(r) => r,
-        None => return false,
+    let Some(signature) = signature(auth, app_key) else {
+        return false;
     };
-    let signature = match rest.strip_prefix(':') {
-        Some(s) => s,
-        None => return false,
-    };
-
-    // Streaming HMAC — no intermediate String allocation
-    let mut mac =
-        HmacSha256::new_from_slice(app_secret.as_bytes()).expect("HMAC can take key of any size");
+    let mut mac = new_mac(app_secret);
     mac.update(socket_id.as_bytes());
     mac.update(b":");
     mac.update(channel.as_bytes());
@@ -43,8 +50,7 @@ pub fn verify_channel_auth(
         mac.update(b":");
         mac.update(data.as_bytes());
     }
-    let expected_sig = hex::encode(mac.finalize().into_bytes());
-    constant_time_eq(signature.as_bytes(), expected_sig.as_bytes())
+    verify_mac(mac, signature)
 }
 
 /// Verify a user signin auth token.
@@ -56,36 +62,53 @@ pub fn verify_signin_auth(
     user_data: &str,
     auth: &str,
 ) -> bool {
-    let rest = match auth.strip_prefix(app_key) {
-        Some(r) => r,
-        None => return false,
+    let Some(signature) = signature(auth, app_key) else {
+        return false;
     };
-    let signature = match rest.strip_prefix(':') {
-        Some(s) => s,
-        None => return false,
-    };
-
-    let mut mac =
-        HmacSha256::new_from_slice(app_secret.as_bytes()).expect("HMAC can take key of any size");
+    let mut mac = new_mac(app_secret);
     mac.update(socket_id.as_bytes());
     mac.update(b"::user::");
     mac.update(user_data.as_bytes());
-    let expected_sig = hex::encode(mac.finalize().into_bytes());
-    constant_time_eq(signature.as_bytes(), expected_sig.as_bytes())
+    verify_mac(mac, signature)
+}
+
+fn http_mac(secret: &str, method: &str, path: &str) -> HmacSha256 {
+    let mut mac = new_mac(secret);
+    mac.update(method.as_bytes());
+    mac.update(b"\n");
+    mac.update(path.as_bytes());
+    mac.update(b"\n");
+    mac
 }
 
 /// Sign an HTTP API request using Pusher's signature scheme.
 pub fn sign_http_request(secret: &str, method: &str, path: &str, query_params: &str) -> String {
-    let string_to_sign = format!("{}\n{}\n{}", method, path, query_params);
-    sign(secret, &string_to_sign)
+    let mut mac = http_mac(secret, method, path);
+    mac.update(query_params.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
-/// Constant-time comparison.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Stream the sorted, decoded query into the MAC without allocating a string per field.
+pub fn verify_http_signature(
+    secret: &str,
+    method: &str,
+    path: &str,
+    query_params: &BTreeMap<String, String>,
+    auth_signature: &str,
+) -> bool {
+    let mut mac = http_mac(secret, method, path);
+    let fields = query_params
+        .iter()
+        .filter(|(key, _)| *key != "auth_signature");
+    for (index, (key, value)) in fields.enumerate() {
+        if index != 0 {
+            mac.update(b"&");
+        }
+        mac.update(key.as_bytes());
+        mac.update(b"=");
+        mac.update(value.as_bytes());
     }
-    a.ct_eq(b).into()
+    verify_mac(mac, auth_signature)
 }
 
 #[cfg(test)]

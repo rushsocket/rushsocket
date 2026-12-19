@@ -1,94 +1,62 @@
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use dashmap::DashMap;
-use governor::clock::DefaultClock;
-use governor::state::{InMemoryState, NotKeyed};
-use governor::{Quota, RateLimiter};
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 
-type Limiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
+type Limiters = DashMap<String, DefaultDirectRateLimiter>;
 
+#[derive(Default)]
 pub struct LocalRateLimiter {
-    /// Per-app backend event limiters (keyed by app_id).
-    backend_limiters: DashMap<String, Arc<Limiter>>,
-    /// Per-socket client event limiters (keyed by socket_id).
-    client_limiters: DashMap<String, Arc<Limiter>>,
-    /// Per-app read request limiters (keyed by app_id).
-    read_limiters: DashMap<String, Arc<Limiter>>,
+    backend_limiters: Limiters,
+    client_limiters: Limiters,
+    read_limiters: Limiters,
 }
 
 impl LocalRateLimiter {
     pub fn new() -> Self {
-        Self {
-            backend_limiters: DashMap::new(),
-            client_limiters: DashMap::new(),
-            read_limiters: DashMap::new(),
-        }
-    }
-}
-
-impl Default for LocalRateLimiter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LocalRateLimiter {
-    fn get_or_create(
-        map: &DashMap<String, Arc<Limiter>>,
-        key: &str,
-        max_per_sec: i64,
-    ) -> Option<Arc<Limiter>> {
-        if max_per_sec <= 0 {
-            return None; // Unlimited
-        }
-        if let Some(limiter) = map.get(key) {
-            return Some(Arc::clone(&limiter));
-        }
-        let limiter = map
-            .entry(key.to_string())
-            .or_insert_with(|| {
-                let n = max_per_sec.clamp(1, u32::MAX as i64) as u32;
-                let quota = Quota::per_second(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN));
-                Arc::new(RateLimiter::direct(quota))
-            })
-            .clone();
-        Some(limiter)
+        Self::default()
     }
 
-    /// Check if a backend event is allowed for an app. Returns true if allowed.
+    fn check(map: &Limiters, key: &str, max_per_sec: i64, count: usize) -> bool {
+        if max_per_sec <= 0 || count == 0 {
+            return true;
+        }
+        let limiter = map.get(key).unwrap_or_else(|| {
+            map.entry(key.to_owned())
+                .or_insert_with(|| {
+                    let n = u32::try_from(max_per_sec).unwrap_or(u32::MAX);
+                    RateLimiter::direct(Quota::per_second(
+                        NonZeroU32::new(n).expect("positive limit"),
+                    ))
+                })
+                .downgrade()
+        });
+        if count == 1 {
+            return limiter.check().is_ok();
+        }
+        let Some(cost) = u32::try_from(count).ok().and_then(NonZeroU32::new) else {
+            return false;
+        };
+        matches!(limiter.check_n(cost), Ok(Ok(())))
+    }
+
     pub fn check_backend_event(&self, app_id: &str, max_per_sec: i64) -> bool {
         self.check_backend_events(app_id, max_per_sec, 1)
     }
 
     /// Reserve the whole batch atomically. A rejected batch consumes no tokens.
     pub fn check_backend_events(&self, app_id: &str, max_per_sec: i64, count: usize) -> bool {
-        let Some(limiter) = Self::get_or_create(&self.backend_limiters, app_id, max_per_sec) else {
-            return true;
-        };
-        let Some(n) = u32::try_from(count).ok().and_then(NonZeroU32::new) else {
-            return count == 0;
-        };
-        matches!(limiter.check_n(n), Ok(Ok(())))
+        Self::check(&self.backend_limiters, app_id, max_per_sec, count)
     }
 
-    /// Check if a client event is allowed for a socket. Returns true if allowed.
     pub fn check_client_event(&self, socket_id: &str, max_per_sec: i64) -> bool {
-        match Self::get_or_create(&self.client_limiters, socket_id, max_per_sec) {
-            Some(limiter) => limiter.check().is_ok(),
-            None => true,
-        }
+        Self::check(&self.client_limiters, socket_id, max_per_sec, 1)
     }
 
-    /// Check if a read request is allowed for an app. Returns true if allowed.
     pub fn check_read_request(&self, app_id: &str, max_per_sec: i64) -> bool {
-        match Self::get_or_create(&self.read_limiters, app_id, max_per_sec) {
-            Some(limiter) => limiter.check().is_ok(),
-            None => true,
-        }
+        Self::check(&self.read_limiters, app_id, max_per_sec, 1)
     }
 
-    /// Remove limiters for a disconnected socket.
     pub fn remove_socket(&self, socket_id: &str) {
         self.client_limiters.remove(socket_id);
     }
@@ -99,19 +67,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_i64_rate_limit_does_not_panic() {
+    fn large_limits_allow_events_and_oversized_batches_consume_nothing() {
         let rl = LocalRateLimiter::new();
-        let _ = rl.check_backend_event("app1", 1i64 << 32);
-        let _ = rl.check_client_event("sock1", i64::MAX);
-        let _ = rl.check_read_request("app1", 1i64 << 33);
+        assert!(rl.check_backend_event("app", 1i64 << 32));
+        assert!(rl.check_client_event("socket", i64::MAX));
+        assert!(rl.check_read_request("app", 1i64 << 33));
+        assert!(!rl.check_backend_events("small", 1, usize::MAX));
+        assert!(rl.check_backend_event("small", 1));
     }
 
     #[test]
-    fn test_unlimited_always_allows() {
+    fn unlimited_and_empty_batches_need_no_limiter() {
         let rl = LocalRateLimiter::new();
-        for _ in 0..1000 {
-            assert!(rl.check_backend_event("app1", -1));
+        for limit in [-1, 0] {
+            assert!(rl.check_backend_events("app", limit, usize::MAX));
+            assert!(rl.check_client_event("socket", limit));
+            assert!(rl.check_read_request("app", limit));
         }
+        assert!(rl.check_backend_events("app", 1, 0));
+        assert!(rl.backend_limiters.is_empty());
+        assert!(rl.client_limiters.is_empty());
+        assert!(rl.read_limiters.is_empty());
     }
 
     #[test]
@@ -133,9 +109,11 @@ mod tests {
     #[test]
     fn test_remove_socket() {
         let rl = LocalRateLimiter::new();
-        rl.check_client_event("sock1", 10);
-        assert!(rl.client_limiters.contains_key("sock1"));
-        rl.remove_socket("sock1");
-        assert!(!rl.client_limiters.contains_key("sock1"));
+        assert!(rl.check_client_event("socket", 1));
+        assert!(!rl.check_client_event("socket", 1));
+        assert!(rl.check_read_request("socket", 1));
+        rl.remove_socket("socket");
+        assert!(rl.check_client_event("socket", 1));
+        assert!(!rl.check_read_request("socket", 1));
     }
 }

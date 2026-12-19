@@ -12,65 +12,57 @@ pub enum ChannelKind {
 
 impl ChannelKind {
     pub fn from_name(name: &str) -> Self {
-        // Pusher v7 cache forms (longest prefix first).
-        if name.starts_with("private-encrypted-cache-") {
-            return ChannelKind::CacheEncryptedPrivate;
+        // Both "private-cache-room" and "cache-private-room" are supported.
+        let (name, cached) = match name.strip_prefix("cache-") {
+            Some(rest) => (rest, true),
+            None => (name, false),
+        };
+        // Match the encrypted prefix before the shorter "private-" prefix.
+        for (prefix, kind, cache_kind) in [
+            (
+                "private-encrypted-",
+                Self::EncryptedPrivate,
+                Self::CacheEncryptedPrivate,
+            ),
+            ("private-", Self::Private, Self::CachePrivate),
+            ("presence-", Self::Presence, Self::CachePresence),
+        ] {
+            if let Some(rest) = name.strip_prefix(prefix) {
+                return if cached || rest.starts_with("cache-") {
+                    cache_kind
+                } else {
+                    kind
+                };
+            }
         }
-        if name.starts_with("presence-cache-") {
-            return ChannelKind::CachePresence;
-        }
-        if name.starts_with("private-cache-") {
-            return ChannelKind::CachePrivate;
-        }
-        // Legacy leading-`cache-` family (cache-private-*, cache-presence-*, cache-*).
-        if let Some(rest) = name.strip_prefix("cache-") {
-            return match Self::from_name_no_cache(rest) {
-                ChannelKind::Public => ChannelKind::CachePublic,
-                ChannelKind::Private => ChannelKind::CachePrivate,
-                ChannelKind::Presence => ChannelKind::CachePresence,
-                ChannelKind::EncryptedPrivate => ChannelKind::CacheEncryptedPrivate,
-                ChannelKind::CachePublic
-                | ChannelKind::CachePrivate
-                | ChannelKind::CachePresence
-                | ChannelKind::CacheEncryptedPrivate => unreachable!(),
-            };
-        }
-        Self::from_name_no_cache(name)
-    }
-
-    fn from_name_no_cache(name: &str) -> Self {
-        if name.starts_with("presence-") {
-            ChannelKind::Presence
-        } else if name.starts_with("private-encrypted-") {
-            ChannelKind::EncryptedPrivate
-        } else if name.starts_with("private-") {
-            ChannelKind::Private
+        if cached {
+            Self::CachePublic
         } else {
-            ChannelKind::Public
+            Self::Public
         }
     }
 
     pub fn is_private(self) -> bool {
         matches!(
             self,
-            ChannelKind::Private
-                | ChannelKind::EncryptedPrivate
-                | ChannelKind::CachePrivate
-                | ChannelKind::CacheEncryptedPrivate
+            Self::Private
+                | Self::EncryptedPrivate
+                | Self::CachePrivate
+                | Self::CacheEncryptedPrivate
         )
     }
 
     pub fn is_presence(self) -> bool {
-        matches!(self, ChannelKind::Presence | ChannelKind::CachePresence)
+        matches!(self, Self::Presence | Self::CachePresence)
     }
 
     pub fn is_cache(self) -> bool {
         matches!(
             self,
-            ChannelKind::CachePublic
-                | ChannelKind::CachePrivate
-                | ChannelKind::CachePresence
-                | ChannelKind::CacheEncryptedPrivate
+            Self::CachePublic
+                | Self::CachePrivate
+                | Self::CachePresence
+                | Self::CacheEncryptedPrivate
         )
     }
 
@@ -82,26 +74,18 @@ impl ChannelKind {
     pub fn allows_client_events(self) -> bool {
         matches!(
             self,
-            ChannelKind::Private
-                | ChannelKind::CachePrivate
-                | ChannelKind::Presence
-                | ChannelKind::CachePresence
+            Self::Private | Self::CachePrivate | Self::Presence | Self::CachePresence
         )
     }
 }
 
 pub fn is_valid_channel_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 200 {
-        return false;
-    }
-    let bytes = name.as_bytes();
-    let start = if bytes[0] == b'#' { 1 } else { 0 };
-    if start == bytes.len() {
-        return false;
-    }
-    bytes[start..].iter().all(|&b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'@' | b',' | b'.' | b';')
-    })
+    let body = name.strip_prefix('#').unwrap_or(name);
+    name.len() <= 200
+        && !body.is_empty()
+        && body.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'@' | b',' | b'.' | b';')
+        })
 }
 
 #[cfg(test)]
@@ -235,6 +219,11 @@ mod tests {
     #[test]
     fn test_invalid_channel_names() {
         assert!(!is_valid_channel_name(""));
+        assert!(!is_valid_channel_name("#"));
+        assert!(!is_valid_channel_name("##room"));
+        assert!(!is_valid_channel_name("room#1"));
+        assert!(is_valid_channel_name(&format!("#{}", "a".repeat(199))));
+        assert!(!is_valid_channel_name(&format!("#{}", "a".repeat(200))));
         assert!(!is_valid_channel_name("has spaces"));
         assert!(!is_valid_channel_name("has\nnewline"));
         assert!(!is_valid_channel_name(&"a".repeat(201)));

@@ -31,10 +31,10 @@ pub struct WebhookEvent {
     pub subscription_count: Option<usize>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct WebhookPayload {
+#[derive(serde::Serialize)]
+struct WebhookPayload<'a> {
     time_ms: u64,
-    events: Vec<WebhookEvent>,
+    events: &'a [WebhookEvent],
 }
 
 struct WebhookWorker {
@@ -63,52 +63,45 @@ impl WebhookWorker {
             tokio::select! {
                 _ = self.shutdown.cancelled(), if !self.rx.is_closed() => self.rx.close(),
                 event = self.rx.recv() => {
-                    match event {
-                        Some(e) => {
-                            batch.push(e);
-                            if batch.len() >= WEBHOOK_BATCH_MAX {
-                                self.flush(&mut batch).await;
-                            }
-                        }
-                        None => {
-                            if !batch.is_empty() {
-                                self.flush(&mut batch).await;
-                            }
-                            return;
-                        }
-                    }
-                }
-                _ = ticker.tick() => {
-                    if !batch.is_empty() {
+                    let Some(event) = event else { break };
+                    batch.push(event);
+                    if batch.len() >= WEBHOOK_BATCH_MAX {
                         self.flush(&mut batch).await;
                     }
                 }
+                _ = ticker.tick() => self.flush(&mut batch).await,
             }
         }
+        self.flush(&mut batch).await;
     }
 
     async fn flush(&self, batch: &mut Vec<WebhookEvent>) {
+        if batch.is_empty() {
+            return;
+        }
         let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
             return;
         };
-        let events: Vec<WebhookEvent> = std::mem::take(batch);
-        let event_count = events.len();
+        let event_count = batch.len();
         let time_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let payload = WebhookPayload { time_ms, events };
-        let body_str = match serde_json::to_string(&payload) {
+        let serialized = serde_json::to_string(&WebhookPayload {
+            time_ms,
+            events: batch,
+        });
+        batch.clear();
+        let body_str = match serialized {
             Ok(b) => b,
             Err(e) => {
                 warn!(error = %e, "Failed to serialize webhook payload");
                 return;
             }
         };
+        let signature = crate::auth::sign(&self.secret, &body_str);
         let body = Bytes::from(body_str);
-        let signature =
-            crate::auth::sign(&self.secret, std::str::from_utf8(&body).unwrap_or_default());
 
         let client = self.client.clone();
         let url = self.url.clone();
@@ -265,9 +258,9 @@ impl WebhookManager {
 
 // Convenience constructors for webhook events
 impl WebhookEvent {
-    pub fn channel_occupied(channel: &str) -> Self {
+    fn new(name: &str, channel: &str) -> Self {
         Self {
-            name: "channel_occupied".to_string(),
+            name: name.to_owned(),
             channel: channel.to_string(),
             user_id: None,
             data: None,
@@ -275,53 +268,31 @@ impl WebhookEvent {
             socket_id: None,
             subscription_count: None,
         }
+    }
+
+    pub fn channel_occupied(channel: &str) -> Self {
+        Self::new("channel_occupied", channel)
     }
 
     pub fn channel_vacated(channel: &str) -> Self {
-        Self {
-            name: "channel_vacated".to_string(),
-            channel: channel.to_string(),
-            user_id: None,
-            data: None,
-            event: None,
-            socket_id: None,
-            subscription_count: None,
-        }
+        Self::new("channel_vacated", channel)
     }
 
     pub fn cache_miss(channel: &str) -> Self {
-        Self {
-            name: "cache_miss".to_string(),
-            channel: channel.to_string(),
-            user_id: None,
-            data: None,
-            event: None,
-            socket_id: None,
-            subscription_count: None,
-        }
+        Self::new("cache_miss", channel)
     }
 
     pub fn member_added(channel: &str, user_id: &str) -> Self {
         Self {
-            name: "member_added".to_string(),
-            channel: channel.to_string(),
-            user_id: Some(user_id.to_string()),
-            data: None,
-            event: None,
-            socket_id: None,
-            subscription_count: None,
+            user_id: Some(user_id.to_owned()),
+            ..Self::new("member_added", channel)
         }
     }
 
     pub fn member_removed(channel: &str, user_id: &str) -> Self {
         Self {
-            name: "member_removed".to_string(),
-            channel: channel.to_string(),
-            user_id: Some(user_id.to_string()),
-            data: None,
-            event: None,
-            socket_id: None,
-            subscription_count: None,
+            user_id: Some(user_id.to_owned()),
+            ..Self::new("member_removed", channel)
         }
     }
 
@@ -343,25 +314,18 @@ impl WebhookEvent {
         user_id: Option<&str>,
     ) -> Self {
         Self {
-            name: "client_event".to_string(),
-            channel: channel.to_string(),
-            user_id: user_id.map(|s| s.to_string()),
+            user_id: user_id.map(str::to_owned),
             data: Some(data),
-            event: Some(event_name.to_string()),
-            socket_id: Some(socket_id.to_string()),
-            subscription_count: None,
+            event: Some(event_name.to_owned()),
+            socket_id: Some(socket_id.to_owned()),
+            ..Self::new("client_event", channel)
         }
     }
 
     pub fn subscription_count(channel: &str, count: usize) -> Self {
         Self {
-            name: "subscription_count".to_string(),
-            channel: channel.to_string(),
-            user_id: None,
-            data: None,
-            event: None,
-            socket_id: None,
             subscription_count: Some(count),
+            ..Self::new("subscription_count", channel)
         }
     }
 }
@@ -370,13 +334,9 @@ impl WebhookEvent {
 mod tests {
     use super::*;
 
-    #[test]
-    fn webhook_batch_max_is_ten() {
-        assert_eq!(WEBHOOK_BATCH_MAX, 10);
-    }
-
     #[tokio::test]
     async fn saturated_delivery_keeps_the_batch_with_the_worker() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (_tx, rx) = mpsc::channel(1);
         let worker = WebhookWorker {
             url: String::new(),
@@ -482,7 +442,7 @@ mod tests {
     fn test_payload_structure() {
         let payload = WebhookPayload {
             time_ms: 1700000000000,
-            events: vec![
+            events: &[
                 WebhookEvent::channel_occupied("ch1"),
                 WebhookEvent::channel_vacated("ch2"),
             ],
@@ -498,11 +458,11 @@ mod tests {
         let body =
             r#"{"time_ms":1700000000000,"events":[{"name":"channel_occupied","channel":"ch1"}]}"#;
 
-        let sig = crate::auth::sign(secret, body);
-
-        // Verify it's a valid hex-encoded SHA256 (64 chars)
-        assert_eq!(sig.len(), 64);
-        assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+        // Python hmac.digest using SHA-256 over the exact request body.
+        assert_eq!(
+            crate::auth::sign(secret, body),
+            "a308939d731e3a0323f950d96229f28ac85fe83b4082ffd6497fe38d1298bcda"
+        );
     }
 
     #[tokio::test]

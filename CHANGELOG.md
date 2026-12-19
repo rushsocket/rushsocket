@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-19
+
+- Publishing to a cache channel with `cache_ttl = 0` clears its previous event in memory and Redis. Redis cache failures are logged.
+- Redis peer discovery and user termination now require an acknowledgement from every expected peer.
+- A duplicate socket ID leaves the existing connection and quota intact. Redis keeps the occupancy token when a peer count is missing or invalid.
+- Presence subscriptions return `pusher:subscription_error` with status `503` when Redis is unavailable and `403` when the channel is full.
+- Broadcasts share a snapshot of channel members. The server reuses the connection’s subscription list for cleanup and counts local channels without copying their names.
+- `rushsocket --version` prints the Cargo package version without starting the server.
+- Configuration files are read once as TOML. The TLS listener and webhook client share one Rustls provider.
+- Rate limit checks avoid an extra reference count update per request. Redis subscribes to all three channels in one command.
+
+**Rust library migration.** Implementations of `Adapter::try_add_presence_member` now return `adapter::PresenceError` in the error case. The values in `Namespace::channels` are now `Arc` snapshots. Use `add_to_channel` and `remove_from_channel` to keep membership in sync.
 
 ## 1.2.3 - 2026-12-17
 

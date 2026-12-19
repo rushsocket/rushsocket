@@ -7,36 +7,26 @@
 //! presence membership, cache replay, concurrent join/leave, quota races,
 //! soak, throughput, and (Redis) two-node cross-broadcast.
 
-use std::collections::BTreeMap;
+mod common;
+
+use common::{
+    APP_ID, TestServer, Ws, channel_auth, recv_json_timeout, sign_query,
+    socket_id_from_established, spawn_server,
+};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
-use rushsocket::config::Config;
-use rushsocket::server::build_app;
-use rushsocket::state::AppState;
+use rushsocket::config::{Config, RedisConfig};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-const SECRET: &str = "rushsocket-secret";
-const KEY: &str = "rushsocket-key";
-const APP_ID: &str = "rushsocket-id";
-
-struct TestServer {
-    http: String,
-    ws: String,
-    #[allow(dead_code)]
-    state: Arc<AppState>,
-}
 
 struct Client {
     ws: Ws,
@@ -54,102 +44,53 @@ fn redis_url() -> Option<String> {
         .map(|_| "redis://127.0.0.1:6379".to_string())
 }
 
-fn local_cfg() -> Config {
-    Config::default()
-}
-
-#[allow(clippy::field_reassign_with_default)]
-fn redis_cfg(url: &str, prefix: &str) -> Config {
-    let mut cfg = Config::default();
-    cfg.adapter = "redis".into();
-    cfg.redis.url = url.to_string();
-    cfg.redis.prefix = prefix.to_string();
-    cfg.redis.request_timeout = 250;
-    cfg
-}
-
-async fn wait_ready(state: &AppState) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if state.is_ready() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    panic!(
-        "adapter not ready after 5s (adapter={})",
-        state.config.adapter
-    );
-}
-
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_test_writer()
-        .try_init();
-}
-
-async fn spawn_server(cfg: Config) -> TestServer {
-    init_tracing();
-    let (app, state) = build_app(cfg).await.expect("build_app");
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    for _ in 0..80 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    wait_ready(&state).await;
-    TestServer {
-        http: format!("http://{addr}"),
-        ws: format!("ws://{addr}/app/{KEY}"),
-        state,
+fn redis_cfg(url: &str, prefix: &str, request_timeout: u64) -> Config {
+    Config {
+        adapter: "redis".into(),
+        redis: RedisConfig {
+            url: url.into(),
+            prefix: prefix.into(),
+            request_timeout,
+        },
+        ..Config::default()
     }
 }
 
 async fn spawn_local() -> TestServer {
-    spawn_server(local_cfg()).await
+    spawn_server(Config::default()).await
 }
 
 async fn spawn_redis() -> Option<TestServer> {
     let url = redis_url()?;
     let prefix = format!("sim-{}", uuid::Uuid::new_v4());
-    Some(spawn_server(redis_cfg(&url, &prefix)).await)
+    Some(spawn_server(redis_cfg(&url, &prefix, 250)).await)
 }
 
-#[allow(clippy::field_reassign_with_default)]
-fn redis_cluster_cfg(url: &str, prefix: &str) -> Config {
-    let mut cfg = redis_cfg(url, prefix);
-    cfg.redis.request_timeout = 1500;
-    cfg
-}
-
-async fn spawn_redis_pair() -> Option<(TestServer, TestServer)> {
+async fn spawn_redis_pair(webhook_url: Option<String>) -> Option<(TestServer, TestServer)> {
     let url = redis_url()?;
     let prefix = format!("sim-pair-{}", uuid::Uuid::new_v4());
-    let a = spawn_server(redis_cluster_cfg(&url, &prefix)).await;
-    let b = spawn_server(redis_cluster_cfg(&url, &prefix)).await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    Some((a, b))
+    let mut cfg = redis_cfg(&url, &prefix, 1500);
+    cfg.apps[0].webhook_url = webhook_url;
+    cfg.apps[0].webhook_batch_ms = 40;
+    Some((spawn_server(cfg.clone()).await, spawn_server(cfg).await))
 }
 
-async fn recv_json_timeout(ws: &mut Ws, timeout: Duration) -> Value {
-    let next = tokio::time::timeout(timeout, ws.next())
+// on_close removes the socket after all last-leave requests and webhook enqueues.
+async fn wait_for_disconnects(srv: &TestServer) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while srv.state.adapter.get_local_connection_count(APP_ID).await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnect cleanup");
+}
+
+async fn drain_webhooks(srv: &TestServer) {
+    let webhooks = srv.state.webhooks.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), webhooks.drain())
         .await
-        .expect("recv timeout")
-        .expect("stream closed")
-        .expect("ws error");
-    match next {
-        Message::Text(t) => serde_json::from_str(&t).expect("json"),
-        other => panic!("unexpected frame {other:?}"),
-    }
+        .expect("webhook drain");
 }
 
 async fn recv_json(ws: &mut Ws) -> Value {
@@ -168,12 +109,6 @@ async fn recv_event(ws: &mut Ws, name: &str) -> Value {
     panic!("did not receive event {name}");
 }
 
-fn socket_id_from_established(msg: &Value) -> String {
-    let data = msg["data"].as_str().expect("double-encoded data");
-    let inner: Value = serde_json::from_str(data).unwrap();
-    inner["socket_id"].as_str().unwrap().to_string()
-}
-
 impl Client {
     async fn connect(url: &str) -> Self {
         let (mut ws, _) = connect_async(url).await.expect("ws connect");
@@ -186,12 +121,16 @@ impl Client {
         Self { ws, socket_id }
     }
 
-    async fn subscribe_public(&mut self, channel: &str) {
-        let frame = json!({"event":"pusher:subscribe","data":{"channel": channel}});
+    async fn send(&mut self, frame: Value) {
         self.ws
             .send(Message::Text(frame.to_string().into()))
             .await
             .unwrap();
+    }
+
+    async fn subscribe_public(&mut self, channel: &str) {
+        let frame = json!({"event":"pusher:subscribe","data":{"channel": channel}});
+        self.send(frame).await;
         let ack = recv_event(&mut self.ws, "pusher_internal:subscription_succeeded").await;
         assert_eq!(ack["channel"], channel);
     }
@@ -199,83 +138,42 @@ impl Client {
     async fn subscribe_private(&mut self, channel: &str) {
         let auth = channel_auth(&self.socket_id, channel, None);
         let frame = json!({"event":"pusher:subscribe","data":{"channel": channel, "auth": auth}});
-        self.ws
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
+        self.send(frame).await;
         let ack = recv_event(&mut self.ws, "pusher_internal:subscription_succeeded").await;
         assert_eq!(ack["channel"], channel);
     }
 
-    async fn subscribe_presence(&mut self, channel: &str, user_id: &str) -> Value {
+    async fn request_presence(&mut self, channel: &str, user_id: &str) {
         let channel_data = json!({"user_id": user_id, "user_info": {"name": user_id}}).to_string();
         let auth = channel_auth(&self.socket_id, channel, Some(&channel_data));
         let frame = json!({
             "event":"pusher:subscribe",
             "data": {"channel": channel, "auth": auth, "channel_data": channel_data}
         });
-        self.ws
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
+        self.send(frame).await;
+    }
+
+    async fn subscribe_presence(&mut self, channel: &str, user_id: &str) -> Value {
+        self.request_presence(channel, user_id).await;
         recv_event(&mut self.ws, "pusher_internal:subscription_succeeded").await
     }
 
     async fn unsubscribe(&mut self, channel: &str) {
         let frame = json!({"event":"pusher:unsubscribe","data":{"channel": channel}});
-        self.ws
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
+        self.send(frame).await;
     }
 
     async fn client_event(&mut self, channel: &str, event: &str, data: Value) {
         let frame = json!({"event": event, "channel": channel, "data": data});
-        self.ws
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
+        self.send(frame).await;
     }
-}
-
-fn channel_auth(socket_id: &str, channel: &str, channel_data: Option<&str>) -> String {
-    let msg = match channel_data {
-        Some(d) => format!("{socket_id}:{channel}:{d}"),
-        None => format!("{socket_id}:{channel}"),
-    };
-    let sig = rushsocket::auth::sign(SECRET, &msg);
-    format!("{KEY}:{sig}")
-}
-
-fn sign_query(method: &str, path: &str, extra: &[(&str, String)]) -> String {
-    let mut params = BTreeMap::new();
-    params.insert("auth_key".to_string(), KEY.to_string());
-    params.insert(
-        "auth_timestamp".to_string(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .to_string(),
-    );
-    params.insert("auth_version".to_string(), "1.0".to_string());
-    for (k, v) in extra {
-        params.insert((*k).to_string(), v.clone());
-    }
-    let qs: String = params
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let sig = rushsocket::auth::sign_http_request(SECRET, method, path, &qs);
-    format!("{qs}&auth_signature={sig}")
 }
 
 async fn rest_get(base: &str, path: &str, extra: &[(&str, String)]) -> (u16, Value) {
     let qs = sign_query("GET", path, extra);
     let resp = reqwest::get(format!("{base}{path}?{qs}")).await.unwrap();
     let status = resp.status().as_u16();
-    let body = resp.json().await.unwrap_or(json!({}));
+    let body = resp.json().await.expect("REST response must be JSON");
     (status, body)
 }
 
@@ -319,14 +217,20 @@ async fn spawn_webhook_sink() -> (String, Arc<Mutex<Vec<Value>>>) {
     let captured = events.clone();
     let app = Router::new().route(
         "/hooks",
-        post(move |body: Bytes| {
+        post(move |headers: HeaderMap, body: String| {
             let captured = captured.clone();
             async move {
-                if let Ok(v) = serde_json::from_slice::<Value>(&body)
-                    && let Some(arr) = v.get("events").and_then(|e| e.as_array())
+                let signature = rushsocket::auth::sign(common::SECRET, &body);
+                if headers.get("x-pusher-key").and_then(|v| v.to_str().ok()) != Some(common::KEY)
+                    || headers
+                        .get("x-pusher-signature")
+                        .and_then(|v| v.to_str().ok())
+                        != Some(&signature)
                 {
-                    captured.lock().unwrap().extend(arr.iter().cloned());
+                    return StatusCode::UNAUTHORIZED;
                 }
+                let payload: Value = serde_json::from_str(&body).unwrap();
+                captured.lock().unwrap().push(payload);
                 StatusCode::OK
             }
         }),
@@ -339,11 +243,12 @@ async fn spawn_webhook_sink() -> (String, Arc<Mutex<Vec<Value>>>) {
     (format!("http://{addr}/hooks"), events)
 }
 
-fn drain_named(events: &Mutex<Vec<Value>>, name: &str, channel: &str) -> usize {
+fn hook_count(events: &Mutex<Vec<Value>>, name: &str, channel: &str) -> usize {
     events
         .lock()
         .unwrap()
         .iter()
+        .flat_map(|batch| batch["events"].as_array().unwrap())
         .filter(|e| e["name"] == name && e["channel"] == channel)
         .count()
 }
@@ -351,13 +256,13 @@ fn drain_named(events: &Mutex<Vec<Value>>, name: &str, channel: &str) -> usize {
 async fn wait_hooks(events: &Mutex<Vec<Value>>, name: &str, channel: &str, min: usize) {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
-        if drain_named(events, name, channel) >= min {
+        if hook_count(events, name, channel) >= min {
             return;
         }
         if Instant::now() >= deadline {
             panic!(
                 "webhook {name}/{channel} expected >= {min}, got {}",
-                drain_named(events, name, channel)
+                hook_count(events, name, channel)
             );
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -390,7 +295,7 @@ async fn scenario_chat_fanout(srv: &TestServer) {
         assert_eq!(ev["channel"], "public-lobby");
     }
 
-    clients.pop().unwrap().unsubscribe("public-lobby").await;
+    clients[0].unsubscribe("public-lobby").await;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let info = channel_info(&srv.http, "public-lobby", "subscription_count").await;
@@ -439,7 +344,10 @@ async fn scenario_presence_room(srv: &TestServer) {
 
     let added = recv_event(&mut alice.ws, "pusher_internal:member_added").await;
     let added_data: Value = serde_json::from_str(added["data"].as_str().unwrap()).unwrap();
-    assert_eq!(added_data["user_id"], "bob");
+    assert_eq!(
+        added_data,
+        json!({"user_id": "bob", "user_info": {"name": "bob"}})
+    );
 
     let path = format!("/apps/{APP_ID}/channels/presence-room/users");
     let (status, users) = rest_get(&srv.http, &path, &[]).await;
@@ -451,7 +359,7 @@ async fn scenario_presence_room(srv: &TestServer) {
     bob.unsubscribe("presence-room").await;
     let removed = recv_event(&mut alice.ws, "pusher_internal:member_removed").await;
     let removed_data: Value = serde_json::from_str(removed["data"].as_str().unwrap()).unwrap();
-    assert_eq!(removed_data["user_id"], "bob");
+    assert_eq!(removed_data, json!({"user_id": "bob"}));
 }
 
 async fn scenario_cache_replay(srv: &TestServer) {
@@ -467,37 +375,22 @@ async fn scenario_cache_replay(srv: &TestServer) {
 
 async fn scenario_join_leave_race(srv: &TestServer) {
     const N: usize = 24;
-    let mut joins = Vec::new();
-    for i in 0..N {
-        let url = srv.ws.clone();
-        joins.push(tokio::spawn(async move {
-            let mut c = Client::connect(&url).await;
-            c.subscribe_public("public-race").await;
-            c
-        }));
-        let _ = i;
-    }
-    let mut clients = Vec::new();
-    for j in joins {
-        clients.push(j.await.unwrap());
-    }
+    let mut clients = join_all((0..N).map(|_| async {
+        let mut client = Client::connect(&srv.ws).await;
+        client.subscribe_public("public-race").await;
+        client
+    }))
+    .await;
     let info = channel_info(&srv.http, "public-race", "subscription_count").await;
     assert_eq!(info["subscription_count"], N, "{info}");
 
-    let keep = clients.pop().unwrap();
-    let leaves: Vec<_> = clients
-        .into_iter()
-        .map(|mut c| {
-            tokio::spawn(async move {
-                c.unsubscribe("public-race").await;
-                c
-            })
-        })
-        .collect();
-    for l in leaves {
-        let _ = l.await.unwrap();
-    }
-
+    // Keep all connections open so disconnect cleanup cannot mask a broken unsubscribe.
+    join_all(
+        clients[1..]
+            .iter_mut()
+            .map(|c| c.unsubscribe("public-race")),
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let info = channel_info(&srv.http, "public-race", "subscription_count").await;
@@ -509,7 +402,7 @@ async fn scenario_join_leave_race(srv: &TestServer) {
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    drop(keep);
+    assert_eq!(connection_count(&srv.http).await, N);
 }
 
 async fn scenario_quota_race(mut cfg: Config) {
@@ -685,21 +578,23 @@ async fn scenario_scale(srv: &TestServer, n: usize, label: &str) {
     assert_eq!(info["subscription_count"], n, "{label} subscription_count");
 
     let t_fanout = Instant::now();
+    let payload = json!({"scale": n}).to_string();
     assert_eq!(
-        trigger(&srv.http, "blast", "public-5k", r#"{"scale":5000}"#).await,
+        trigger(&srv.http, "blast", "public-5k", &payload).await,
         200
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     for (i, c) in clients.iter_mut().enumerate() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "{label} fan-out stalled at client {i}/{n}");
         loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "{label} fan-out stalled at client {i}/{n}");
             let ev = recv_json_timeout(&mut c.ws, left).await;
             if ev["event"] == "pusher:ping" {
                 continue;
             }
             assert_eq!(ev["event"], "blast", "client {i}: {ev}");
             assert_eq!(ev["channel"], "public-5k");
+            assert_eq!(ev["data"], payload);
             break;
         }
     }
@@ -711,6 +606,51 @@ async fn scenario_scale(srv: &TestServer, n: usize, label: &str) {
         connect_elapsed.as_secs_f64(),
         fanout_elapsed.as_secs_f64()
     );
+}
+
+#[tokio::test]
+async fn redis_presence_distinguishes_storage_failure_from_capacity() -> anyhow::Result<()> {
+    use redis::AsyncCommands;
+
+    let Some(url) = redis_url() else {
+        return Ok(());
+    };
+    let prefix = format!("sim-presence-{}", uuid::Uuid::new_v4());
+    let mut cfg = redis_cfg(&url, &prefix, 250);
+    cfg.apps[0].max_presence_members_per_channel = 1;
+    let srv = spawn_server(cfg).await;
+    let mut alice = Client::connect(&srv.ws).await;
+    let room = "presence-capacity";
+
+    // A wrong-type index makes the real Lua operation fail without taking Redis offline.
+    let mut redis = redis::Client::open(url)?
+        .get_multiplexed_async_connection()
+        .await?;
+    let index = format!("{prefix}:presence_nodes:{APP_ID}:{room}");
+    redis.set_ex::<_, _, ()>(&index, "invalid", 15).await?;
+    alice.request_presence(room, "alice").await;
+    let error = recv_json(&mut alice.ws).await;
+    assert_eq!(error["event"], "pusher:subscription_error");
+    let data: Value = serde_json::from_str(error["data"].as_str().unwrap())?;
+    assert_eq!(data["status"], 503);
+    assert_eq!(srv.state.adapter.get_local_channel_count(APP_ID).await, 0);
+
+    redis.del::<_, ()>(&index).await?;
+    alice.subscribe_presence(room, "alice").await;
+    let mut bob = Client::connect(&srv.ws).await;
+    bob.request_presence(room, "bob").await;
+    let error = recv_json(&mut bob.ws).await;
+    assert_eq!(error["event"], "pusher:subscription_error");
+    let data: Value = serde_json::from_str(error["data"].as_str().unwrap())?;
+    assert_eq!(data["status"], 403);
+    assert_eq!(
+        srv.state
+            .adapter
+            .get_presence_user_count(APP_ID, room)
+            .await,
+        1
+    );
+    Ok(())
 }
 
 // --- local ---
@@ -742,7 +682,7 @@ async fn local_join_leave_race() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_quota_race() {
-    scenario_quota_race(local_cfg()).await;
+    scenario_quota_race(Config::default()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -755,17 +695,50 @@ async fn local_throughput() {
     scenario_throughput(&spawn_local().await, "local").await;
 }
 
+#[tokio::test]
+async fn webhook_flushes_ten_events_then_drains_the_remainder() {
+    use rushsocket::webhook::WebhookEvent;
+
+    let (url, batches) = spawn_webhook_sink().await;
+    let mut cfg = Config::default();
+    cfg.apps[0].webhook_url = Some(url);
+    cfg.apps[0].webhook_batch_ms = 60_000;
+    let srv = spawn_server(cfg).await;
+    let manager = srv.state.webhooks.as_ref().unwrap();
+    let sender = manager.get(APP_ID).unwrap();
+    for count in 1..=11 {
+        sender.send(WebhookEvent::subscription_count("room", count));
+    }
+    wait_hooks(&batches, "subscription_count", "room", 10).await;
+    assert_eq!(hook_count(&batches, "subscription_count", "room"), 10);
+    drain_webhooks(&srv).await;
+
+    let batches = batches.lock().unwrap();
+    assert_eq!(batches.len(), 2);
+    let first = batches[0]["events"].as_array().unwrap();
+    assert_eq!(first.len(), 10);
+    for (i, event) in first.iter().enumerate() {
+        assert_eq!(event["subscription_count"], i + 1);
+    }
+    assert_eq!(
+        batches[1]["events"],
+        json!([{
+            "name": "subscription_count", "channel": "room", "subscription_count": 11
+        }])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_occupancy_webhook() {
     let (hook_url, events) = spawn_webhook_sink().await;
-    let mut cfg = local_cfg();
+    let mut cfg = Config::default();
     cfg.apps[0].webhook_url = Some(hook_url);
     cfg.apps[0].webhook_batch_ms = 40;
     let srv = spawn_server(cfg).await;
     let mut c = Client::connect(&srv.ws).await;
     c.subscribe_public("public-local-occ").await;
     wait_hooks(&events, "channel_occupied", "public-local-occ", 1).await;
-    c.ws.close(None).await.ok();
+    c.ws.close(None).await.unwrap();
     wait_hooks(&events, "channel_vacated", "public-local-occ", 1).await;
 }
 
@@ -778,14 +751,14 @@ async fn redis_one_node_occupancy_webhook() {
         return;
     };
     let (hook_url, events) = spawn_webhook_sink().await;
-    let mut cfg = redis_cfg(&url, &format!("sim-one-{}", uuid::Uuid::new_v4()));
+    let mut cfg = redis_cfg(&url, &format!("sim-one-{}", uuid::Uuid::new_v4()), 250);
     cfg.apps[0].webhook_url = Some(hook_url);
     cfg.apps[0].webhook_batch_ms = 40;
     let srv = spawn_server(cfg).await;
     let mut c = Client::connect(&srv.ws).await;
     c.subscribe_public("public-one").await;
     wait_hooks(&events, "channel_occupied", "public-one", 1).await;
-    c.ws.close(None).await.ok();
+    c.ws.close(None).await.unwrap();
     wait_hooks(&events, "channel_vacated", "public-one", 1).await;
 }
 
@@ -841,7 +814,7 @@ async fn redis_quota_race() {
         return;
     };
     let prefix = format!("sim-quota-{}", uuid::Uuid::new_v4());
-    scenario_quota_race(redis_cfg(&url, &prefix)).await;
+    scenario_quota_race(redis_cfg(&url, &prefix, 250)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -864,7 +837,7 @@ async fn redis_throughput() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redis_two_node_broadcast_and_occupancy() {
-    let Some((a, b)) = spawn_redis_pair().await else {
+    let Some((a, b)) = spawn_redis_pair(None).await else {
         eprintln!("skipping redis_two_node_broadcast_and_occupancy");
         return;
     };
@@ -900,72 +873,45 @@ async fn redis_two_node_broadcast_and_occupancy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redis_two_node_occupancy_webhook_once() {
-    let Some(url) = redis_url() else {
+    let (hook_url, events) = spawn_webhook_sink().await;
+    let Some((a, b)) = spawn_redis_pair(Some(hook_url)).await else {
         eprintln!("skipping redis_two_node_occupancy_webhook_once");
         return;
     };
-    let (hook_url, events) = spawn_webhook_sink().await;
-    let prefix = format!("sim-occ-{}", uuid::Uuid::new_v4());
-    let mut cfg_a = redis_cluster_cfg(&url, &prefix);
-    let mut cfg_b = redis_cluster_cfg(&url, &prefix);
-    cfg_a.apps[0].webhook_url = Some(hook_url.clone());
-    cfg_a.apps[0].webhook_batch_ms = 40;
-    cfg_b.apps[0].webhook_url = Some(hook_url);
-    cfg_b.apps[0].webhook_batch_ms = 40;
-    let a = spawn_server(cfg_a).await;
-    let b = spawn_server(cfg_b).await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
-
+    let key = format!(
+        "{}:occupied:{APP_ID}:public-occ",
+        a.state.config.redis.prefix
+    );
     let mut ca = Client::connect(&a.ws).await;
     ca.subscribe_public("public-occ").await;
     wait_hooks(&events, "channel_occupied", "public-occ", 1).await;
-
+    let first_claim = occupancy_key(&key).await.unwrap();
     let mut cb = Client::connect(&b.ws).await;
     cb.subscribe_public("public-occ").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(
-        drain_named(&events, "channel_occupied", "public-occ"),
-        1,
-        "second node must not re-fire occupied"
-    );
+    // The subscribe acknowledgement precedes the Redis write. Wait until
+    // this socket processes its next message before checking the token.
+    cb.send(json!({"event":"pusher:ping","data":{}})).await;
+    recv_event(&mut cb.ws, "pusher:pong").await;
+    let second_claim = occupancy_key(&key).await.unwrap();
+    assert_ne!(first_claim, second_claim);
 
-    // Browser-style disconnect (no unsubscribe ack). The remaining node must
-    // keep occupancy; the last close should emit a single vacated.
-    ca.ws.close(None).await.ok();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(
-        drain_named(&events, "channel_vacated", "public-occ"),
-        0,
-        "must not vacate while the other node still has a subscriber; hooks={:?}",
-        events.lock().unwrap()
-    );
+    ca.ws.close(None).await.unwrap();
+    wait_for_disconnects(&a).await;
+    drain_webhooks(&a).await;
+    assert_eq!(occupancy_key(&key).await, Some(second_claim));
+    assert_eq!(hook_count(&events, "channel_vacated", "public-occ"), 0);
 
-    cb.ws.close(None).await.ok();
-
-    // Vacate RPC is fail-closed: timeout does not DEL. The occupancy key then
-    // expires at 15s because no node still has local subscribers to EXPIRE it.
-    let occ_key = format!("{prefix}:occupied:{APP_ID}:public-occ");
-    let deadline = Instant::now() + Duration::from_secs(18);
-    loop {
-        let vacated_hooks = drain_named(&events, "channel_vacated", "public-occ");
-        let redis_occ = occupancy_key(&occ_key).await;
-        if vacated_hooks >= 1 || redis_occ.is_none() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "occupancy did not clear (webhook or 15s TTL). hooks={:?} redis_occ={redis_occ:?}",
-                events.lock().unwrap()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert_eq!(drain_named(&events, "channel_occupied", "public-occ"), 1);
+    cb.ws.close(None).await.unwrap();
+    wait_for_disconnects(&b).await;
+    drain_webhooks(&b).await;
+    assert_eq!(occupancy_key(&key).await, None);
+    assert_eq!(hook_count(&events, "channel_occupied", "public-occ"), 1);
+    assert_eq!(hook_count(&events, "channel_vacated", "public-occ"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redis_two_node_vacate_under_fanout() {
-    let Some((responder, requester)) = spawn_redis_pair().await else {
+    let Some((responder, requester)) = spawn_redis_pair(None).await else {
         eprintln!("skipping redis_two_node_vacate_under_fanout");
         return;
     };
@@ -983,7 +929,10 @@ async fn redis_two_node_vacate_under_fanout() {
     let flood = tokio::spawn(async move {
         let payload = "x".repeat(4096);
         for _ in 0..30 {
-            let _ = trigger(&flood_http, "hol", "public-hol", &payload).await;
+            assert_eq!(
+                trigger(&flood_http, "hol", "public-hol", &payload).await,
+                200
+            );
         }
     });
 
@@ -993,12 +942,12 @@ async fn redis_two_node_vacate_under_fanout() {
         .vacate_rpc_incomplete
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    q.ws.close(None).await.ok();
+    let first = recv_event(&mut r_clients[0].ws, "hol").await;
+    assert_eq!(first["data"], "x".repeat(4096));
+    q.ws.close(None).await.unwrap();
+    flood.await.expect("publish task");
 
-    // Longer than redis_cluster_cfg request_timeout (1500ms) so a timeout would
-    // have incremented vacate_rpc_incomplete.
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    wait_for_disconnects(&requester).await;
     let occ_key = format!(
         "{}:occupied:{}:public-hol",
         responder.state.config.redis.prefix, APP_ID
@@ -1017,26 +966,20 @@ async fn redis_two_node_vacate_under_fanout() {
         incomplete_before,
         "requester last-leave RPC must complete under fan-out (received == expected)"
     );
-    assert_eq!(r_clients.len(), 64);
+    assert_eq!(
+        responder
+            .state
+            .adapter
+            .get_local_connection_count(APP_ID)
+            .await,
+        64
+    );
 
-    let _ = flood.await;
     for mut c in r_clients {
-        c.ws.close(None).await.ok();
+        c.ws.close(None).await.unwrap();
     }
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let redis_occ = occupancy_key(&occ_key).await;
-        if redis_occ.is_none() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "occupancy did not clear after last responder leave within 5s (not 15s TTL). redis_occ={redis_occ:?}"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_disconnects(&responder).await;
+    assert_eq!(occupancy_key(&occ_key).await, None);
 }
 
 async fn occupancy_key(key: &str) -> Option<String> {

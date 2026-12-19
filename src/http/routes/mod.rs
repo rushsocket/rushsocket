@@ -121,7 +121,7 @@ async fn publish(
     socket_id: Option<&str>,
 ) -> Result<(), ApiError> {
     if app.enable_cache_channels && ChannelKind::from_name(channel).is_cache() {
-        let key = format!("cache:{}:{channel}", app.id);
+        let key = crate::cache::channel_key(&app.id, channel);
         state
             .cache
             .set(&key, &message, state.config.cache_ttl)

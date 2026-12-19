@@ -6,36 +6,27 @@ use bytes::Bytes;
 use dashmap::DashMap;
 
 use super::namespace::Namespace;
-use super::{Adapter, ChannelInfo};
+use super::{Adapter, ChannelInfo, PresenceError};
 use crate::protocol::channels::ChannelKind;
 use crate::websocket::connection::WsConnection;
 
+#[derive(Default)]
 pub struct LocalAdapter {
     namespaces: DashMap<String, Arc<Namespace>>,
 }
 
 impl LocalAdapter {
     pub fn new() -> Self {
-        Self {
-            namespaces: DashMap::new(),
-        }
+        Self::default()
     }
-}
 
-impl Default for LocalAdapter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LocalAdapter {
     fn get_or_create_ns(&self, app_id: &str) -> Arc<Namespace> {
         if let Some(ns) = self.get_ns(app_id) {
             return ns;
         }
         self.namespaces
             .entry(app_id.to_string())
-            .or_insert_with(|| Arc::new(Namespace::new()))
+            .or_default()
             .clone()
     }
 
@@ -74,19 +65,13 @@ impl Adapter for LocalAdapter {
         conn: Arc<WsConnection>,
         limit: i64,
     ) -> super::Admit {
-        if self.get_or_create_ns(app_id).try_add_socket(conn, limit) {
-            super::Admit::Ok
-        } else {
-            super::Admit::OverQuota
-        }
+        self.get_or_create_ns(app_id).admit_socket(conn, limit)
     }
 
     async fn remove_socket(&self, app_id: &str, socket_id: &str) -> Vec<String> {
-        if let Some(ns) = self.get_ns(app_id) {
-            ns.remove_socket(socket_id)
-        } else {
-            vec![]
-        }
+        self.get_ns(app_id)
+            .map(|ns| ns.remove_socket(socket_id))
+            .unwrap_or_default()
     }
 
     async fn add_to_channel(&self, app_id: &str, socket_id: &str, channel: &str) -> bool {
@@ -95,11 +80,8 @@ impl Adapter for LocalAdapter {
     }
 
     async fn remove_from_channel(&self, app_id: &str, socket_id: &str, channel: &str) -> bool {
-        if let Some(ns) = self.get_ns(app_id) {
-            ns.remove_from_channel(socket_id, channel)
-        } else {
-            false
-        }
+        self.get_ns(app_id)
+            .is_some_and(|ns| ns.remove_from_channel(socket_id, channel))
     }
 
     async fn send_to_channel(
@@ -118,6 +100,10 @@ impl Adapter for LocalAdapter {
         self.get_ns(app_id)
             .map(|ns| ns.get_connection_count())
             .unwrap_or(0)
+    }
+
+    async fn get_local_channel_count(&self, app_id: &str) -> usize {
+        self.get_ns(app_id).map_or(0, |ns| ns.channels.len())
     }
 
     async fn get_channels(&self, app_id: &str) -> Vec<String> {
@@ -190,7 +176,6 @@ impl Adapter for LocalAdapter {
             .add_presence_member(channel, socket_id, user_id, user_info)
     }
 
-    #[allow(clippy::result_unit_err)]
     async fn try_add_presence_member(
         &self,
         app_id: &str,
@@ -199,7 +184,7 @@ impl Adapter for LocalAdapter {
         user_id: &str,
         user_info: &serde_json::Value,
         max_members: usize,
-    ) -> Result<(bool, HashMap<String, serde_json::Value>), ()> {
+    ) -> Result<(bool, HashMap<String, serde_json::Value>), PresenceError> {
         self.get_or_create_ns(app_id).try_add_presence_member(
             channel,
             socket_id,
@@ -216,11 +201,8 @@ impl Adapter for LocalAdapter {
         socket_id: &str,
         user_id: &str,
     ) -> bool {
-        if let Some(ns) = self.get_ns(app_id) {
-            ns.remove_presence_member(channel, socket_id, user_id)
-        } else {
-            false
-        }
+        self.get_ns(app_id)
+            .is_some_and(|ns| ns.remove_presence_member(channel, socket_id, user_id))
     }
 
     async fn get_presence_user_count(&self, app_id: &str, channel: &str) -> usize {
