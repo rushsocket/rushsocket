@@ -632,7 +632,7 @@ Use `wss://` for WebSocket connections and `https://` for REST and readiness che
 
 ---
 
-## ☁️ Cloudflare (WSS Proxy)
+## ☁ Cloudflare (WSS Proxy)
 
 Use a TLS reverse proxy for the public WebSocket endpoint and keep the [HTTP API private](#private-http-api).
 
@@ -677,7 +677,7 @@ With caching enabled, a new subscription gets the cached event after its subscri
 
 ---
 
-## 🏗️ Architecture
+## 🏗 Architecture
 
 ### 🔄 Connection Lifecycle
 
